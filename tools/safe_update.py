@@ -5,6 +5,12 @@ Only for a camera that already has cold-boot persistence. The launcher, boot set
 saved look are never written. Every step refuses to run unless the previous one is proven, and
 the look program stays disabled until the new file has survived a restart.
 
+    update    everything below in one go, with a single restart at the end. The running look
+              program is stopped over USB, and the new file is read back from flash itself
+              (caches dropped) instead of after a restart.                          -> restart
+
+Or, one step at a time:
+
     prepare   pin the new program (--sha256), back up + verify, disable autostart   -> restart
     install   (look program must not be running) stage, verify, rename              -> restart
     enable    after that restart: verify again, enable autostart                    -> restart
@@ -15,6 +21,7 @@ the look program stays disabled until the new file has survived a restart.
 "Restart" always means: battery out for 10 seconds. The power switch only suspends the camera.
 
 After any STOPPED or lost connection the look program is either disabled or untouched:
+  * during update: restart the camera, then `install`, restart, `enable` (or `check` if it was done).
   * during prepare / install / rollback: run the same step again; it is safe to repeat.
   * during enable: run `check`. If autostart is already on, just restart; else repeat `enable`.
   * to go back to the old program at any time: disable, restart, rollback, restart, enable.
@@ -230,12 +237,24 @@ class Updater:
         self.manifest()
         self.replace(self.old_program(), "rolled back")
 
-    def enable(self) -> None:
+    def update(self, program: bytes, digest: str) -> None:
+        self.prepare(program, digest)
+        if self.running():
+            self.sh(f"{TARGET} stop > /dev/null 2>&1 || true")
+            for _ in range(10):
+                if not self.running():
+                    break
+                self.sh("sleep 1")
+        self.install()
+        self.sh("echo 3 > /proc/sys/vm/drop_caches")
+        self.enable(restarted=False)
+
+    def enable(self, restarted: bool = True) -> None:
         m = self.manifest()
         if m["phase"] not in ("installed", "rolled back"):
             raise Stop("nothing verified to enable: run `install` (or `rollback`) first")
         up = self.uptime()
-        if not (up < m["uptime"] or self.now() - up > m["time"] + 2):
+        if restarted and not (up < m["uptime"] or self.now() - up > m["time"] + 2):
             raise Stop("the camera has not been restarted since the last step")
         if not self.exists(DISABLE):
             raise Stop("autostart is already enabled; run `check`")
@@ -251,7 +270,7 @@ class Updater:
         self.sh("sync")
         if self.exists(DISABLE):
             raise Stop("could not enable autostart")
-        self.say("Verified after restart. Looks will start with the camera again.")
+        self.say("Verified. Looks will start with the camera again.")
 
     def disable(self) -> None:
         self.write(DISABLE, b"1\n")
@@ -268,7 +287,7 @@ class Updater:
             self.say(self.cam.readFile("/tmp/bionz_hud.log").decode("latin1")[-4000:])
 
 
-STEPS = ("prepare", "install", "enable", "check", "rollback", "disable")
+STEPS = ("update", "prepare", "install", "enable", "check", "rollback", "disable")
 
 
 def main() -> int:
@@ -277,10 +296,10 @@ def main() -> int:
     ap.add_argument("--pmca-dir", type=Path, required=True)
     ap.add_argument("--backup-dir", type=Path, required=True)
     ap.add_argument("--program", type=Path, default=TOOLS.parent / "build" / "rx100_isp_test")
-    ap.add_argument("--sha256", help="digest of the tested program (required by prepare)")
+    ap.add_argument("--sha256", help="digest of the tested program (required by update and prepare)")
     a = ap.parse_args()
-    if a.step == "prepare" and not a.sha256:
-        ap.error("prepare needs --sha256")
+    if a.step in ("update", "prepare") and not a.sha256:
+        ap.error(f"{a.step} needs --sha256")
     import bringup
     import deploy_hud
     ok = False
@@ -288,8 +307,8 @@ def main() -> int:
         deploy_hud.unmount_sony_volumes()
         with bringup.PmcaSenserAdapter(a.pmca_dir) as cam:
             u = Updater(cam, a.backup_dir)
-            if a.step == "prepare":
-                u.prepare(a.program.read_bytes(), a.sha256)
+            if a.step in ("update", "prepare"):
+                getattr(u, a.step)(a.program.read_bytes(), a.sha256)
             else:
                 getattr(u, a.step)()
         ok = True

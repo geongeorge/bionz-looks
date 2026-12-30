@@ -18,7 +18,7 @@ Operated entirely with one hand in Live View — **without touching Sony's menus
 - **Short-tap `?` (Trash button):** Instant **Quick Shift** to the next film look + crisp top-center HUD pill badge (shows `"CLASSIC CHROME"` or `"CLASSIC CHROME 70%"`).
 - **Hold `?` (~0.4s):** Rescans `/mnt/LOOKS` on your SD card and opens the translucent **BIONZ LOOKS** scrollable Film Picker Menu (up to **48 looks**):
   - **5-way Up / Down** or **Rear Control Wheel:** Instant `<1 ms` cursor glide + hold auto-repeat with `176 ms` apply debounce.
-  - **5-way Left / Right:** Dial **Look Strength (`10% – 100%`)** live — smoothly blends Gamma, 3×3 Color Matrix, and 405-point 3D LUT deltas against Stock Sony with a live orange strength bar!
+  - **5-way Left / Right** or **Front Lens Control Ring** (only while the menu is open)**:** Dial **Look Strength (`10% – 100%`)** live — smoothly blends Gamma, 3×3 Color Matrix, and 405-point 3D LUT deltas against Stock Sony with a live orange strength bar!
   - **Center (OK):** Confirm look & strength and close menu.
   - **`?` / `MENU` / `Fn` / Half-shutter (`S1`):** Close menu cleanly.
 - **Dynamic SD Card Look Loader (`/mnt/LOOKS/`):** Drop any custom `.cube`-compiled `.blook` files into `/LOOKS/` on your SD card — they automatically appear in the picker with a cyan `SD` badge (plus `3D` badge for 3D LUT looks) the next time you hold `?`!
@@ -122,7 +122,7 @@ What this does (~10–20 seconds):
 
 When you see **`Done! Sony SD volumes cleanly unmounted — safe to unplug USB and shoot.`**, unplug the USB cable:
 - **Short-tap `?`** → instant **Quick Shift** to the next film look + top HUD pill.
-- **Hold `?` (~0.4s)** → opens the **BIONZ LOOKS** scrollable Film Picker Menu (`Up/Down` or Rear Wheel = scroll look, `Left/Right` = Strength `10%–100%`, `OK` = confirm, `?` = close).
+- **Hold `?` (~0.4s)** → opens the **BIONZ LOOKS** scrollable Film Picker Menu (`Up/Down` or Rear Wheel = scroll look, `Left/Right` or Front Lens Ring = Strength `10%–100%`, `OK` = confirm, `?` = close).
 
 ### Re-Launching After a Battery Swap (~3 Seconds)
 Normal power-off keeps `bionz-looks` running in RAM (`warm.mode=2`). If you pull the battery to swap cells, your `/tmp/LOOKS` presets stay stored on `/dev/nflasha7`, so you can restart in ~3 seconds with:
@@ -152,17 +152,17 @@ How it works safely (no `LD_PRELOAD`, USB recovery `sen.elf` stays untouched):
   ```
 
 ### Updating a camera that already has persistence
-`tools/safe_update.py` replaces only the look program. It backs up and verifies first, keeps looks switched off until the new file has survived a restart, and can roll back. "Restart" means battery out for 10 seconds: the power switch only suspends the camera.
+`tools/safe_update.py` replaces only the look program. It backs up first, stops the running look program over USB, verifies the new file, and can roll back.
 
 ```bash
 shasum -a 256 build/rx100_isp_test   # digest of the build you tested
-update() { sudo ../.pmca-venv/bin/python tools/safe_update.py "$@" --pmca-dir ../Sony-PMCA-RE --backup-dir ../camera-backup; }
-update prepare --sha256 <digest>     # then restart the camera
-update install                       # then restart
-update enable                        # then restart
+sudo ../.pmca-venv/bin/python tools/safe_update.py update --sha256 <digest> \
+  --pmca-dir ../Sony-PMCA-RE --backup-dir ../camera-backup
 ```
 
-Run it with `--help` for `check`, `disable`, `rollback` and what to do if the connection drops.
+Then restart once: battery out for 10 seconds. The power switch only suspends the camera.
+
+Use a new backup folder for each update. Run it with `--help` for the slower one-step-at-a-time way, `check`, `disable`, `rollback` and what to do if the connection drops.
 
 ### Sleep and wake
 The camera resets its image processor when it sleeps, and Sony's code programs it again only at the first shot. The HUD notices this, releases Sony's code, and puts the look back within seconds. **If the look's name is not on screen, the look is not active yet.**
