@@ -151,6 +151,22 @@ How it works safely (no `LD_PRELOAD`, USB recovery `sen.elf` stays untouched):
   sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --uninstall-persist
   ```
 
+### Updating a camera that already has persistence
+`tools/safe_update.py` replaces only the look program. It backs up and verifies first, keeps looks switched off until the new file has survived a restart, and can roll back. "Restart" means battery out for 10 seconds: the power switch only suspends the camera.
+
+```bash
+shasum -a 256 build/rx100_isp_test   # digest of the build you tested
+update() { sudo ../.pmca-venv/bin/python tools/safe_update.py "$@" --pmca-dir ../Sony-PMCA-RE --backup-dir ../camera-backup; }
+update prepare --sha256 <digest>     # then restart the camera
+update install                       # then restart
+update enable                        # then restart
+```
+
+Run it with `--help` for `check`, `disable`, `rollback` and what to do if the connection drops.
+
+### Sleep and wake
+The camera resets its image processor when it sleeps, and Sony's code programs it again only at the first shot. The HUD notices this, releases Sony's code, and puts the look back within seconds. **If the look's name is not on screen, the look is not active yet.**
+
 ### Other Modes & Uninstalling / Resetting to Factory Stock
 - **Use built-in Creative Style menu instead of HUD:**
   ```bash
@@ -160,7 +176,7 @@ How it works safely (no `LD_PRELOAD`, USB recovery `sen.elf` stays untouched):
   ```bash
   sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --stop
   ```
-- **Instant hardware reset (no computer needed):** Unplug USB and **pull the battery for ~10 seconds** — the camera boots 100% factory stock.
+- **Instant hardware reset (no computer needed):** Unplug USB and **pull the battery for ~10 seconds** — the camera boots 100% factory stock. With cold-boot persistence installed, looks start again on the next boot: put an empty file named `DISABLE` in the SD card's `LOOKS` folder first.
 
 ---
 
@@ -237,6 +253,8 @@ bionz-looks/
 └── tests/
     ├── test_cube_to_blook.py       # Compiler, companding & color-math tests
     ├── test_preview_blook.py       # `.blook` decoder & preview renderer tests
+    ├── test_heal.py                # Reset / sleep recovery against Sony's real writers (Unicorn)
+    ├── test_safe_update.py         # Updater, with USB lost at every operation
     ├── test_bringup.py             # Mocked USB senser bring-up & H10 dump analyzer tests
     └── test_unicorn_isp.py         # Runs real ARMv6 binary against v1.10 av-cam.bin in Unicorn
 ```

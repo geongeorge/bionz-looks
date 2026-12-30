@@ -3,7 +3,7 @@
 
 Pure Python (no numpy dependency required) so it runs anywhere with Python 3.8+.
 Outputs a verified 2,144-byte `BLOK` v2 binary ready for CXD4132 CamCore CC SRAM:
-  - 9 x u32 gamma segment log2 knot counts (0xF4015494, stock (2,2,3,4,4,4,4,3,3))
+  - 9 x u32 gamma segment log2 knot counts (0xF4015494, stock (2,2,4,3,4,4,3,4,3))
   - 96 x u32 piecewise hardware 1D gamma curve (0xF4015300, 11-bit input -> 10-bit out)
   - 3x3 Q10 main/still color matrix (0xF401550C)
   - 3x3 Q10 signed 13-bit live-view color matrix (0xF401C308)

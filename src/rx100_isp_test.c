@@ -508,6 +508,35 @@ static int read_isp_sentinels(uint32_t *out_g0, uint32_t *out_m0) {
     return ok ? 0 : -1;
 }
 
+/* True only if /proc/<pid> is one of our own daemons ("...rx100_isp_test" "hud..."/"watch"). */
+static int is_our_daemon(uint32_t pid) {
+    char path[32], cl[96];
+    char num[12];
+    int n = 0, k = 0;
+    const char *pre = "/proc/", *post = "/cmdline";
+    uint32_t v = pid;
+    do { num[n++] = (char)('0' + v % 10u); v /= 10u; } while (v != 0u);
+    while (pre[k]) { path[k] = pre[k]; k++; }
+    while (n > 0) path[k++] = num[--n];
+    for (int i = 0; post[i]; i++) path[k++] = post[i];
+    path[k] = '\0';
+    int fd = (int)sys_open(path, SYS_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    long len = sys_read(fd, cl, sizeof(cl) - 1u);
+    sys_close(fd);
+    if (len <= 0) return 0; /* exited or zombie */
+    cl[len] = '\0';
+    long e = 0;
+    while (e < len && cl[e]) e++;
+    static const char name[] = "rx100_isp_test";
+    long nl = (long)sizeof(name) - 1;
+    if (e < nl || e + 1 >= len) return 0;
+    for (long i = 0; i < nl; i++) if (cl[e - nl + i] != name[i]) return 0;
+    if (e > nl && cl[e - nl - 1] != '/') return 0;
+    const char *arg = cl + e + 1;
+    return str_eq(arg, "hud") || str_eq(arg, "hud-boot") || str_eq(arg, "watch");
+}
+
 static void kill_existing_watch(void) {
     int fd = (int)sys_open(WATCH_PID_PATH, SYS_O_RDONLY, 0);
     if (fd < 0) return;
@@ -518,9 +547,10 @@ static void kill_existing_watch(void) {
     buf[n] = '\0';
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = '\0';
     uint32_t pid = 0;
-    if (parse_uint(buf, 10u, &pid) == 0 && pid > 1u && pid != (uint32_t)sys_getpid()) {
+    /* The PID file is on NAND and outlives a reboot: the number may now belong to Sony's code */
+    if (parse_uint(buf, 10u, &pid) == 0 && pid > 1u && pid != (uint32_t)sys_getpid() && is_our_daemon(pid)) {
         (void)sys_kill((int)pid, 15);
-        sys_sleep_ms(150u);
+        for (int i = 0; i < 20 && is_our_daemon(pid); i++) sys_sleep_ms(50u);
     }
 }
 
@@ -733,16 +763,74 @@ static int is_identity_main_matrix(const struct isp_snapshot *s) {
     return (m[1] == 0 && m[2] == 0 && m[3] == 0 && m[5] == 0 && m[6] == 0 && m[7] == 0) ? 1 : 0;
 }
 
-static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
-                           int idx, uint32_t strength_pct, int quiet_log,
-                           int *out_custom, uint32_t *out_g0, uint32_t *out_m0) {
+/*
+ * ISP-reset recovery. When the camera resets the ISP, only Sony's writers can program the gamma
+ * layout again, but while a look is active those writers are patched out, so the look could
+ * neither be re-applied nor ever recover. Recovery un-patches them, waits for Sony's code to
+ * program the ISP, then puts the look back. Tick = 40 ms.
+ */
+#define HEAL_POLL_TICKS   5u   /* look at the ISP every 200 ms */
+#define HEAL_READY_POLLS  2u   /* same fully programmed state twice in a row */
+#define HEAL_GAMMA_POLLS  10u  /* matrix still identity: wait ~2 s, then use the saved stock matrix */
+#define HEAL_WAIT_FIRST   6u
+#define HEAL_WAIT_MAX     100u /* 4 s: never fight a camera that keeps resetting */
+#define HEAL_HELD_TICKS   250u /* look held for 10 s: forget earlier resets */
+#define WATCH_TICKS       6u   /* check an active look every 240 ms */
+#define WATCH_CONFIRM     3u   /* layout differs but matrix intact: confirm on consecutive ticks */
+
+#define HEAL_REWRITES     2u   /* quick repairs of an overwritten look before backing off */
+#define HEAL_PRIME_POLLS  2u   /* power-on values twice in a row: Sony will not program before a shot */
+#define HEAL_PRIME_FAILS  3u   /* then stop trying this session and wait for Sony */
+#define HEAL_PRIME_SHORT  50u  /* wiped again within 2 s counts as a failure too */
+#define HEAL_PRIME_OFF    1000u /* rollback impossible: not again this session */
+#define HEAL_MENDS        8u   /* rollback attempts, with back-off, before leaving it to Sony */
+#define HEAL_LOGS         20u  /* per session: the log lives on NAND */
+
+static struct {
+    int pending, idx;   /* a look waits for the ISP to be ready */
+    int dirty;          /* un-patching (or restoring stock) failed: retried until it succeeds */
+    uint32_t strength, wait, backoff, ready, gamma_only, mat_sum, held, suspect, rewrites, logs, asleep, prime_fails, primed, mends;
+} g_heal;
+static struct isp_expect g_expect; /* look verified on the ISP, its writers patched */
+static struct isp_expect g_left;   /* look last seen on the ISP when its writers were released */
+
+static void expect_keep_left(void) {
+    if (!g_expect.valid) return;
+    const uint32_t *src = (const uint32_t *)&g_expect;
+    volatile uint32_t *dst = (volatile uint32_t *)&g_left; /* volatile: no libc memcpy here */
+    for (uint32_t i = 0; i < sizeof(g_left) / 4u; i++) dst[i] = src[i];
+}
+
+static struct isp_wake g_wake;
+
+/* Finish rolling back a torn wake-up write. 1 = nothing (left) to do, -1 = try again later. */
+static int hud_mend(int log, uint32_t pa) {
+    if (!g_wake.torn) return 1;
+    int rc = isp_wake_recover(pa, &g_live_stock, &g_wake);
+    if (rc == ISP_OK) { g_heal.mends = 0; return 1; }
+    if (rc == ISP_ERR_PATCH) { g_heal.dirty = 1; return -1; } /* un-patching always comes first */
+    if (++g_heal.mends < HEAL_MENDS) return -1;
+    g_heal.mends = 0;
+    g_wake.torn = 0; /* the writers are free: the next shot programs everything anyway */
+    tiny_puts_fd(log, "rollback gave up -> next shot repairs it\n");
+    g_heal.prime_fails = HEAL_PRIME_OFF;
+    return 1;
+}
+
+static int hud_apply_now(int log, uint32_t pa, const struct look_catalog *cat,
+                         int idx, uint32_t strength_pct, int quiet_log,
+                         int *out_custom) {
     if (idx <= 0 || idx >= cat->count || strength_pct == 0u) {
         struct isp_snapshot snap;
         const struct isp_snapshot *sp = g_live_stock_valid
             ? &g_live_stock
             : ((load_best_stock_snap(&snap) == 0) ? &snap : 0);
-        int rc = isp_restore_stock(pa, sp);
+        expect_keep_left();
+        g_expect.valid = 0;
         *out_custom = 0;
+        int rc = isp_restore_stock_left(pa, sp, &g_left);
+        if (rc == ISP_OK && hud_mend(log, pa) < 0) rc = ISP_ERR_VERIFY; /* `dirty` retries it */
+        if (rc == ISP_OK) g_left.valid = 0;
         if (!quiet_log) {
             tiny_puts_fd(log, "apply 0 -> STOCK SONY rc=");
             if (rc < 0) tiny_puts_fd(log, "-");
@@ -767,7 +855,7 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
     int rc;
     if (g_live_stock_valid) {
         /* Ultra-fast RAM-cached swap (~3-5ms, zero NAND I/O, zero 50ms/60ms sleeps!) */
-        rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct);
+        rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct, &g_expect, 0);
     } else {
         /* First apply of session: capture settled live stock snapshot & reject boot-identity matrix! */
         struct isp_snapshot scratch;
@@ -778,23 +866,25 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
             if (load_snapshot_file(STOCK_STD_PATH, &g_live_stock) == 0 && !is_identity_main_matrix(&g_live_stock)) {
                 tiny_puts_fd(log, "live mat was identity -> using stock_std\n");
             } else {
-                tiny_puts_fd(log, "live mat still identity -> deferring apply\n");
+                if (!g_heal.pending) tiny_puts_fd(log, "live mat still identity -> deferring apply\n");
                 return ISP_ERR_IMPLAUSIBLE;
             }
         }
+        /* A baseline with other knot positions must be neither blended with nor saved */
+        if (rc == ISP_OK && !isp_segs_equal(g_live_stock.gamma_segs, blk->gamma_seg_counts)) rc = ISP_ERR_SEGS;
         if (rc == ISP_OK) {
             g_live_stock_valid = 1;
             if (!g_stock_saved_nand && !is_identity_main_matrix(&g_live_stock)) {
                 (void)save_snapshot_file(STOCK_SNAP_PATH, &g_live_stock);
                 g_stock_saved_nand = 1;
             }
-            rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct);
+            rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct, &g_expect, 0);
         }
     }
 
     if (rc == ISP_OK) {
+        g_left.valid = 0;
         *out_custom = 1;
-        (void)read_isp_sentinels(out_g0, out_m0);
         if (!quiet_log) {
             tiny_puts_fd(log, "apply ");
             tiny_putdec_fd(log, (uint32_t)idx);
@@ -804,7 +894,7 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
             tiny_putdec_fd(log, strength_pct);
             tiny_puts_fd(log, "%\n");
         }
-    } else {
+    } else if (!g_heal.pending) { /* once per reset: the log lives on NAND */
         tiny_puts_fd(log, "apply failed: ");
         tiny_puts_fd(log, isp_strerror(rc));
         tiny_puts_fd(log, "\n");
@@ -812,14 +902,195 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
     return rc;
 }
 
+static void hud_heal_log(int log, const char *msg) {
+    if (g_heal.logs >= HEAL_LOGS) return;
+    g_heal.logs++;
+    tiny_puts_fd(log, msg);
+}
+
+static void hud_heal_back_off(void) {
+    g_heal.backoff = (g_heal.backoff == 0u) ? HEAL_WAIT_FIRST : g_heal.backoff * 2u;
+    if (g_heal.backoff > HEAL_WAIT_MAX) g_heal.backoff = HEAL_WAIT_MAX;
+    g_heal.wait = g_heal.backoff;
+}
+
+/* Hand the ISP back to Sony's code and remember what to re-apply. If un-patching fails now,
+ * `dirty` keeps hud_isp_tick() trying: Sony's writers must never stay blocked. */
+static void hud_heal_arm(int log, uint32_t pa, int idx, uint32_t strength_pct, int *out_custom) {
+    expect_keep_left();
+    g_expect.valid = 0;
+    *out_custom = 0;
+    int rc = isp_restore_stock(pa, 0); /* snap = 0: un-patch only, SRAM is Sony's to rewrite */
+    if (rc != ISP_OK && !g_heal.dirty) hud_heal_log(log, "un-patch failed -> will retry\n");
+    if (!g_heal.pending) hud_heal_log(log, "isp was reset -> waiting for Sony to program it\n");
+    g_heal.dirty    = (rc != ISP_OK);
+    g_heal.pending  = 1;
+    g_heal.idx      = idx;
+    g_heal.strength = strength_pct;
+    g_heal.ready    = g_heal.gamma_only = g_heal.asleep = 0;
+    if (g_heal.primed && g_heal.held < HEAL_PRIME_SHORT) g_heal.prime_fails++; /* did not last */
+    g_heal.primed   = 0;
+    if (g_heal.held >= HEAL_PRIME_SHORT) g_heal.backoff = 0; /* it did last: a new sleep, not a fight */
+    g_heal.held     = 0;
+    hud_heal_back_off();
+}
+
+/*
+ * After waking up the ISP holds its power-on values until the first shot, which would then miss
+ * the look. Program it ourselves with the camera's own stock layout plus the look. Any doubt
+ * (other values, no verified stock data) means: do nothing and keep waiting for Sony.
+ */
+static int hud_prime(int log, uint32_t pa, const struct look_catalog *cat, int *custom) {
+    const uint32_t need = (1u << ISP_BLK_GAMMA) | (1u << ISP_BLK_MAIN);
+    if (!g_live_stock_valid || !cat->blook_valid[g_heal.idx] || !g_expect.ctrl_valid ||
+        (isp_blocks_from_flags(cat->blooks[g_heal.idx].flags) & need) != need) return 0;
+    if (g_heal.prime_fails >= HEAL_PRIME_FAILS) return 0;
+    int identity = 0, match = 0;
+    uint32_t sum = 0;
+    int st = isp_live_state(ISP_POWER_ON_SEGS, 0, 0, &identity, &sum, &match);
+    if (st == ISP_LIVE_ERR || !match || !identity) { g_heal.asleep = 0; return 0; }
+    if (++g_heal.asleep < HEAL_PRIME_POLLS) return 0;
+    g_heal.asleep = 0;
+    int rc = isp_fast_swap_blook_strength(pa, &cat->blooks[g_heal.idx], &g_live_stock, g_heal.strength, &g_expect, &g_wake);
+    if (rc != ISP_OK) {
+        g_heal.prime_fails++;
+        hud_heal_log(log, "programming after wake-up failed\n");
+        hud_heal_arm(log, pa, g_heal.idx, g_heal.strength, custom);
+        return 1;
+    }
+    g_left.valid = 0;
+    *custom = 1;
+    g_heal.pending = 0;
+    g_heal.held = g_heal.suspect = 0;
+    g_heal.primed = 1;
+    hud_heal_log(log, "woke up -> look restored\n");
+    return 1;
+}
+
+/* Everything that may pass later. A bad look file, or an ISP that is merely busy at the first
+ * apply, changed nothing and stays a plain error. */
+static int hud_needs_heal(int rc) {
+    return rc != ISP_OK && rc != ISP_ERR_BLOOK && rc != ISP_ERR_UNSTABLE && rc != ISP_ERR_PA;
+}
+
+/*
+ * Apply the user's choice, or queue it if that is not possible yet. A queued choice returns ISP_OK
+ * (it is the current choice and hud_isp_tick() will carry it out) with *out_custom = 0.
+ */
+static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
+                           int idx, uint32_t strength_pct, int quiet_log, int *out_custom) {
+    if (idx > 0 && (g_heal.pending || g_heal.dirty)) { /* hud_isp_tick() is the only one that applies now */
+        g_heal.pending = 1;
+        g_heal.idx = idx;
+        g_heal.strength = strength_pct;
+        return ISP_OK;
+    }
+    g_heal.held = g_heal.suspect = g_heal.primed = 0;
+    if (idx <= 0) {
+        g_heal.pending = 0;
+        g_heal.backoff = g_heal.rewrites = 0;
+    }
+    int rc = hud_apply_now(log, pa, cat, idx, strength_pct, quiet_log, out_custom);
+    if (idx <= 0) {
+        g_heal.dirty = (rc != ISP_OK);
+        if (g_heal.dirty) hud_heal_back_off();
+        return ISP_OK;
+    }
+    if (hud_needs_heal(rc)) {
+        hud_heal_arm(log, pa, idx, strength_pct, out_custom);
+        return ISP_OK;
+    }
+    return rc;
+}
+
+/* Once per 40 ms tick while the shooting screen is live: guard the active look, or bring it back. */
+static void hud_isp_tick(int log, uint32_t pa, const struct look_catalog *cat, uint32_t tick,
+                         int idx, uint32_t strength_pct, int *custom) {
+    int identity = 0, match = 0;
+    uint32_t sum = 0;
+
+    if (g_heal.dirty) {
+        if (g_heal.wait > 0u) { g_heal.wait--; return; }
+        int rc = g_heal.pending ? isp_restore_stock(pa, 0)
+                                : hud_apply_now(log, pa, cat, 0, 0u, 1, custom);
+        if (rc != ISP_OK) { hud_heal_back_off(); return; }
+        g_heal.dirty = 0;
+        hud_heal_log(log, "un-patched\n");
+        g_heal.ready = g_heal.gamma_only = 0;
+        return;
+    }
+
+    if (!g_heal.pending) {
+        if (g_heal.held < HEAL_HELD_TICKS) g_heal.held++;
+        else {
+            g_heal.backoff = g_heal.rewrites = 0;
+            if (g_heal.prime_fails < HEAL_PRIME_OFF) g_heal.prime_fails = 0;
+        }
+        if (!*custom || !g_expect.valid) return;
+        if (g_heal.suspect == 0u && (tick % WATCH_TICKS) != 0u) return;
+        int st = isp_live_state(g_expect.segs, &g_expect, tick / WATCH_TICKS, &identity, &sum, &match);
+        if (st == ISP_LIVE_ERR || match) { g_heal.suspect = 0; return; }
+        if (st == ISP_LIVE_RESET && !identity && ++g_heal.suspect < WATCH_CONFIRM) return;
+        if (st == ISP_LIVE_RESET || ++g_heal.rewrites > HEAL_REWRITES) {
+            g_heal.suspect = 0;
+            hud_heal_arm(log, pa, idx, strength_pct, custom); /* reads `held` */
+            g_heal.held = 0;
+            return;
+        }
+        (void)hud_apply_index(log, pa, cat, idx, strength_pct, 1, custom); /* same layout: rewrite */
+        return;
+    }
+
+    if (g_heal.wait > 0u) { g_heal.wait--; return; }
+    g_heal.wait = HEAL_POLL_TICKS - 1u;
+    if (g_heal.idx >= cat->count) { g_heal.pending = 0; return; }
+    if (hud_mend(log, pa) < 0) { hud_heal_back_off(); return; }
+    if (hud_prime(log, pa, cat, custom)) return;
+    const uint32_t *segs = cat->blook_valid[g_heal.idx] ? cat->blooks[g_heal.idx].gamma_seg_counts
+                         : g_live_stock_valid ? g_live_stock.gamma_segs : 0;
+    if (segs) {
+        int st = isp_live_state(segs, 0, 0, &identity, &sum, &match);
+        if (st == ISP_LIVE_READY) {
+            g_heal.ready = (g_heal.ready > 0u && sum == g_heal.mat_sum) ? g_heal.ready + 1u : 1u;
+            g_heal.mat_sum = sum;
+            g_heal.gamma_only = 0;
+        } else {
+            g_heal.ready = 0;
+            g_heal.gamma_only = (st == ISP_LIVE_GAMMA) ? g_heal.gamma_only + 1u : 0u;
+        }
+        if (g_heal.ready < HEAL_READY_POLLS && g_heal.gamma_only < HEAL_GAMMA_POLLS) return;
+    }
+    int rc = hud_apply_now(log, pa, cat, g_heal.idx, g_heal.strength, 1, custom);
+    if (rc == ISP_OK) {
+        g_heal.pending = 0;
+        g_heal.held = g_heal.suspect = 0;
+        hud_heal_log(log, "isp ready -> look restored\n");
+    } else {
+        hud_heal_arm(log, pa, g_heal.idx, g_heal.strength, custom);
+    }
+}
+
 static void save_last_look(int idx, uint32_t strength_pct) {
+    static int saved_idx = -1;
+    static uint32_t saved_str = 0;
+    if (idx == saved_idx && strength_pct == saved_str) return; /* NAND: write only real changes */
+    char buf[32];
+    uint32_t v[2] = { (uint32_t)(idx < 0 ? 0 : idx), strength_pct }, n = 0;
+    for (int k = 0; k < 2; k++) {
+        char d[12];
+        int c = 0;
+        do { d[c++] = (char)('0' + v[k] % 10u); v[k] /= 10u; } while (v[k] != 0u);
+        while (c > 0) buf[n++] = d[--c];
+        buf[n++] = k ? '\n' : ' ';
+    }
     int fd = (int)sys_open(LAST_LOOK_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, 0644);
     if (fd < 0) return;
-    tiny_putdec_fd(fd, (uint32_t)(idx < 0 ? 0 : idx));
-    tiny_puts_fd(fd, " ");
-    tiny_putdec_fd(fd, strength_pct);
-    tiny_puts_fd(fd, "\n");
+    int ok = (sys_write(fd, buf, n) == (long)n);
     sys_close(fd);
+    if (ok) {
+        saved_idx = idx;
+        saved_str = strength_pct;
+    }
 }
 
 static int load_last_look(int *out_idx, uint32_t *out_str) {
@@ -962,7 +1233,6 @@ static int do_hud(uint32_t pa, int boot_wait) {
     uint32_t strength_pct = 100u;
     uint32_t active_strength = 100u;
     int active_custom = 0;
-    uint32_t active_g0 = 0, active_m0 = 0;
 
     /* Restore user's last confirmed film look automatically once Live View settles */
     int pending_restore_idx = 0;
@@ -1064,7 +1334,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             if (menu_open) {
                 if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                     if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
                     }
@@ -1082,7 +1352,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             if (menu_open) {
                 if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                     if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
                     }
@@ -1103,7 +1373,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             if (menu_open) {
                 if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                     if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
                     }
@@ -1118,7 +1388,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
         if (((fn && !prev_fn) || (mbtn && !prev_menu)) && menu_open) {
             if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                 if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                    &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                    &active_custom) == ISP_OK) {
                     active_idx = cursor;
                     active_strength = strength_pct;
                 }
@@ -1178,7 +1448,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     pending_apply_ticks = 0;
                     if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                         if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                            &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                            &active_custom) == ISP_OK) {
                             active_idx = cursor;
                             active_strength = strength_pct;
                         }
@@ -1187,7 +1457,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     pending_restore_idx = 0;
                     osd_clear_menu(&osd);
                     rx100_input_set_menu_inhibit(&inp, 0u);
-                    if (active_idx > 0 && active_idx < g_cat.count) {
+                    if (active_custom && active_idx > 0 && active_idx < g_cat.count) {
                         osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                         pill_drawn = 1;
                     } else {
@@ -1219,6 +1489,11 @@ static int do_hud(uint32_t pa, int boot_wait) {
                             menu_open = 1;
                             idle_ticks = 0;
                             cursor = active_idx;
+                            if (pending_restore_idx > 0 && pending_restore_idx < g_cat.count) {
+                                cursor = pending_restore_idx; /* closing the menu applies it */
+                                strength_pct = pending_restore_str;
+                            }
+                            pending_restore_idx = 0;
                             if (pill_drawn) {
                                 osd_clear_pill(&osd);
                                 pill_drawn = 0;
@@ -1237,14 +1512,16 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     int next_idx = active_idx + 1;
                     if (next_idx >= g_cat.count) next_idx = 0;
                     if (hud_apply_index(log, pa, &g_cat, next_idx, strength_pct, 0,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = next_idx;
                         active_strength = strength_pct;
                         save_last_look(active_idx, active_strength);
                     }
-                    osd_draw_pill(&osd, g_cat.names[active_idx],
-                                  (active_idx == 0) ? 100u : active_strength);
-                    pill_drawn = 1;
+                    if (active_idx == 0 || active_custom) { /* a queued look shows once it is on */
+                        osd_draw_pill(&osd, g_cat.names[active_idx],
+                                      (active_idx == 0) ? 100u : active_strength);
+                        pill_drawn = 1;
+                    }
                     stock_pill_ticks = (active_idx == 0) ? 50u : 0u; /* hide STOCK SONY badge after 2s */
                 }
             }
@@ -1330,7 +1607,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     pending_apply_ticks = 0;
                     if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                         if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                            &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                            &active_custom) == ISP_OK) {
                             active_idx = cursor;
                             active_strength = strength_pct;
                         }
@@ -1340,7 +1617,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     osd_clear_menu(&osd);
                     rx100_input_set_menu_inhibit(&inp, 0u);
                     save_last_look(active_idx, active_strength);
-                    if (active_idx > 0) {
+                    if (active_custom && active_idx > 0) {
                         osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                         pill_drawn = 1;
                     } else {
@@ -1360,7 +1637,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                 if (pending_apply_ticks == 0 &&
                     (cursor != active_idx || (cursor > 0 && strength_pct != active_strength))) {
                     if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 1,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
                         osd_draw_menu(&osd, g_cat.name_ptrs, g_cat.flags, g_cat.count,
@@ -1371,7 +1648,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                 /* 10-second auto-close safety watchdog (@ 10ms tick) */
                 if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
                     if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
                     }
@@ -1382,7 +1659,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                 osd_clear_menu(&osd);
                 rx100_input_set_menu_inhibit(&inp, 0u);
                 save_last_look(active_idx, active_strength);
-                if (active_idx > 0) {
+                if (active_custom && active_idx > 0) {
                     osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                     pill_drawn = 1;
                 }
@@ -1396,7 +1673,13 @@ static int do_hud(uint32_t pa, int boot_wait) {
             fw_hold_ticks = 0;
             /* Keep compact top-center pill rock-solid without flicker */
             if (armed) {
-                if (active_idx > 0 && active_idx < g_cat.count) {
+                if (active_idx > 0 && !active_custom) {
+                    /* Look is not on the image right now: do not claim it is */
+                    if (pill_drawn) {
+                        osd_clear_pill(&osd);
+                        pill_drawn = 0;
+                    }
+                } else if (active_idx > 0 && active_idx < g_cat.count) {
                     if (!pill_drawn) {
                         osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                         pill_drawn = 1;
@@ -1419,13 +1702,15 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     restore_delay_ticks--;
                 } else {
                     if (hud_apply_index(log, pa, &g_cat, pending_restore_idx, pending_restore_str, 0,
-                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                                        &active_custom) == ISP_OK) {
                         active_idx = pending_restore_idx;
                         active_strength = pending_restore_str;
                         cursor = active_idx;
                         strength_pct = active_strength;
-                        osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
-                        pill_drawn = 1;
+                        if (active_custom) {
+                            osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
+                            pill_drawn = 1;
+                        }
                         pending_restore_idx = 0;
                     } else if (restore_retries > 0) {
                         restore_retries--;
@@ -1435,13 +1720,9 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     }
                 }
             }
-            /* Fast (~240ms) post-shot / wake Live View SRAM self-heal */
-            if (active_custom && is_liveview && (tick % 6u) == 0u) {
-                uint32_t g0 = 0, m0 = 0;
-                if (read_isp_sentinels(&g0, &m0) == 0 && (g0 != active_g0 || m0 != active_m0)) {
-                    (void)hud_apply_index(log, pa, &g_cat, active_idx, active_strength, 1,
-                                          &active_custom, &active_g0, &active_m0);
-                }
+            /* Not limited to `armed`: burst shots during Auto Review need the look too */
+            if (is_liveview && !in_playback) {
+                hud_isp_tick(log, pa, &g_cat, tick, active_idx, active_strength, &active_custom);
             }
         }
 
@@ -1460,6 +1741,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
 }
 
 static int do_watch(uint32_t pa) {
+    uint32_t active_g0 = 0, active_m0 = 0;
     int states[ISP_BLK_COUNT];
     int code = do_probe_ddr(1, pa, states);
     if (code != 0) return code;
@@ -1509,7 +1791,6 @@ static int do_watch(uint32_t pa) {
     int applied_slot = -1;
     int last_err_slot = -1;
     int active_custom = 0;
-    uint32_t active_g0 = 0, active_m0 = 0;
     uint32_t tick = 0;
 
     for (;;) {
@@ -1598,6 +1879,32 @@ static int do_watch(uint32_t pa) {
     return 0;
 }
 
+#ifdef BIONZ_HEAL_TEST
+/* Emulator-only build (never deployed): the HUD's apply/heal/sentinel path without im.elf or OSD.
+ * /tmp/ticks holds one char per 40 ms tick: '.' idle, '1'..'9' pick that look, '0' stock,
+ * 'A'..'C' looks 1..3 at 50%. */
+static int do_heal_test(uint32_t pa) {
+    static char script[4096];
+    int fd = (int)sys_open("/tmp/ticks", SYS_O_RDONLY, 0);
+    long n = sys_read(fd, script, sizeof(script));
+    sys_close(fd);
+    refresh_look_catalog(&g_cat);
+    int custom = 0, idx = 0;
+    uint32_t str = 100u;
+    for (long t = 0; t < n; t++) {
+        char c = script[t];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'C')) {
+            idx = (c >= 'A') ? c - 'A' + 1 : c - '0';
+            str = (c >= 'A') ? 50u : 100u;
+            if (hud_apply_index(1, pa, &g_cat, idx, str, 0, &custom) != ISP_OK) return 3;
+        }
+        hud_isp_tick(1, pa, &g_cat, (uint32_t)t, idx, str, &custom);
+        sys_sleep_ms(40u);
+    }
+    return 0;
+}
+#endif
+
 static int usage(const char *err) {
     if (err) {
         tiny_puts_fd(2, "ERROR: ");
@@ -1646,6 +1953,9 @@ int main_c(int argc, char **argv) {
         int states[ISP_BLK_COUNT];
         return do_probe_ddr(1, pa, states);
     }
+#ifdef BIONZ_HEAL_TEST
+    if (str_eq(cmd, "heal-test"))  return do_heal_test(RX100M2_AVCAM_DEFAULT_PA);
+#endif
     if (str_eq(cmd, "probe-mmio")) return do_probe_mmio(pa);
     if (str_eq(cmd, "apply"))      return do_apply(argv[2], pa);
     if (str_eq(cmd, "restore"))    return do_restore(pa);
