@@ -9,7 +9,7 @@ BUILD_DIR := build
 
 .PHONY: all clean test presets verify-elf
 
-all: $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_im_launcher $(BUILD_DIR)/bionz_looks.so verify-elf presets
+all: $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/rx100_heal_test $(BUILD_DIR)/bionz_im_launcher $(BUILD_DIR)/bionz_looks.so verify-elf presets
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -22,6 +22,10 @@ $(BUILD_DIR)/libsonydl.so: src/libsonydl_stub.c | $(BUILD_DIR)
 # Zero-libc static ARMv6 SoftVFP binary for Linux 2.6.29 (pmca-console serviceshell testing)
 $(BUILD_DIR)/rx100_isp_test: src/rx100_isp_test.c src/isp_engine.h src/osd_hud.h src/rx100_input.h src/linux_eabi_sys.h include/blook_format.h include/cxd4132_isp.h | $(BUILD_DIR)
 	$(ZIG) cc -target $(ARM_TGT) -mcpu=$(ARM_CPU) $(CFLAGS) -nostdlib -static -Wl,--build-id=none -o $@ src/rx100_isp_test.c
+
+# Emulator-only: same source plus the `heal-test` driver. Never deployed.
+$(BUILD_DIR)/rx100_heal_test: $(BUILD_DIR)/rx100_isp_test
+	$(ZIG) cc -target $(ARM_TGT) -mcpu=$(ARM_CPU) $(CFLAGS) -DBIONZ_HEAL_TEST -nostdlib -static -Wl,--build-id=none -o $@ src/rx100_isp_test.c
 
 # Tiny static ARMv6 im.elf wrapper for cold-boot persistence (no LD_PRELOAD, SD kill switch)
 $(BUILD_DIR)/bionz_im_launcher: src/bionz_im_launcher.c src/linux_eabi_sys.h | $(BUILD_DIR)

@@ -15,7 +15,9 @@
  *      consecutive reads, plausible content. A snapshot is never carried over between looks.
  *   6. isp_restore_stock() un-patches writers first (DDR-only, cannot bus-fault), then
  *      rewrites SRAM only for the blocks that were actually patched.
- *   7. Never writes the gamma segment registers; refuses if they differ from the .blook.
+ *   7. Refuses if the gamma segment registers differ from the .blook. Only exception, on explicit
+ *      request (`prime`): they and the main matrix hold the exact power-on values seen after a
+ *      wake-up. Then it writes the camera's own stock layout, as Sony's writer does at a shot.
  *   8. Always clears 3D LUT WEN (0xF4015D40) after touching the banks.
  */
 
@@ -40,6 +42,42 @@ struct isp_snapshot {
     uint32_t lut3d_ctrl[4];    /* 0xF4015D00 (en), +0x30 (gain), +0x34 (mode), +0x38 (bypass) */
     uint32_t lut3d[BLOOK_LUT3D_COUNT];
 };
+
+/* What the ISP must contain while a look is active */
+struct isp_expect {
+    uint32_t valid, blocks;
+    uint32_t segs[BLOOK_GAMMA_SEG_COUNT];
+    uint32_t gamma[BLOOK_GAMMA_COUNT];
+    uint32_t main[9]; /* low 13 bits */
+    uint32_t ctrl_valid, ctrl[3]; /* 0xF4015500..08, kept when `valid` is cleared */
+};
+
+/*
+ * Record of one wake-up write. `torn` = it failed and could not be rolled back completely, so the
+ * registers may hold a mixture of the power-on values, the look and stock.
+ */
+struct isp_wake {
+    uint32_t torn;
+    uint32_t on_gamma[BLOOK_GAMMA_COUNT], look_gamma[BLOOK_GAMMA_COUNT], on_ctrl[3];
+};
+
+static inline int isp_segs_equal(const volatile uint32_t *live, const uint32_t *want) {
+    for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) if (live[i] != want[i]) return 0;
+    return 1;
+}
+
+/* Power-on layout, read from the camera after waking from sleep */
+static const uint32_t ISP_POWER_ON_SEGS[BLOOK_GAMMA_SEG_COUNT] = {4u, 4u, 4u, 4u, 3u, 3u, 2u, 3u, 2u};
+
+static inline int isp_gamma_equal(const volatile uint32_t *live, const uint32_t *want) {
+    for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) if ((live[i] & 0xFFFFu) != (want[i] & 0xFFFFu)) return 0;
+    return 1;
+}
+
+static inline int isp_main_equal(const volatile uint32_t *live, const uint32_t *want) {
+    for (uint32_t i = 0; i < 9u; i++) if ((live[i] & 0x1FFFu) != (want[i] & 0x1FFFu)) return 0;
+    return 1;
+}
 
 struct devmem_region {
     void     *base;
@@ -216,6 +254,7 @@ enum {
     ISP_ERR_UNSTABLE    = -11, /* no two consecutive snapshots matched */
     ISP_ERR_IMPLAUSIBLE = -12, /* all-zero / idle / polluted ISP registers */
     ISP_ERR_SEGS        = -13, /* live gamma segment counts != .blook counts */
+    ISP_ERR_VERIFY      = -15, /* registers did not hold the look; writers un-patched */
     ISP_ERR_LV_IDLE     = -14  /* compose requested but live-view matrix is idle */
 };
 
@@ -236,6 +275,7 @@ static inline const char *isp_strerror(int rc) {
     case ISP_ERR_UNSTABLE:    return "ISP registers never settled";
     case ISP_ERR_IMPLAUSIBLE: return "ISP registers implausible (idle/all-zero?); enter Live View";
     case ISP_ERR_SEGS:        return "live gamma segment counts differ from .blook";
+    case ISP_ERR_VERIFY:      return "look did not read back; writers un-patched";
     case ISP_ERR_LV_IDLE:     return "live-view matrix idle; cannot compose look x stock";
     default:                  return "unknown error";
     }
@@ -277,7 +317,7 @@ static inline int isp_mmio_map(int fd, uint32_t blocks, int writable, struct isp
     int bad = 0;
     if (blocks & (1u << ISP_BLK_GAMMA)) {
         bad |= devmem_open_region(fd, CXD4132_GAMMA_PA, CXD4132_GAMMA_WORDS * 4u, writable, &m->gam);
-        bad |= devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, 0, &m->segs);
+        bad |= devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, writable, &m->segs);
     }
     if (blocks & (1u << ISP_BLK_MAIN)) {
         bad |= devmem_open_region(fd, CXD4132_MAT_MAIN_PA, CXD4132_MAT_MAIN_WORDS * 4u, writable, &m->mat);
@@ -538,9 +578,12 @@ static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut,
  * Un-patch all 4 writers, then (if `snap` is valid) put the stock SRAM content back for the
  * blocks that were patched. Un-patching comes first because it only touches DDR: if the ISP
  * is clock-gated and the MMIO access faults, av-cam is already back to stock code.
- * Blocks whose writer was never patched are left alone: av-cam kept them current.
+ * Blocks whose writer was never patched are left alone: av-cam kept them current. Exception:
+ * `left` (may be 0) describes a look whose writers were released earlier without rewriting SRAM;
+ * its blocks are put back too, but only while they still hold exactly that look.
  */
-static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot *snap) {
+static inline int isp_restore_stock_left(uint32_t avcam_pa, const struct isp_snapshot *snap,
+                                         const struct isp_expect *left) {
     if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
     int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
     if (fd < 0) return ISP_ERR_DEVMEM;
@@ -559,16 +602,32 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
     if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0) != 0) rc = ISP_ERR_PATCH;
     devmem_close_region(&lut_ctrl_rw);
 
-    if (patched != 0u && snap && snap->magic == SNAP_MAGIC && snap->valid) {
+    uint32_t old = (left && left->valid) ? (left->blocks & ~patched) : 0u;
+    old &= (1u << ISP_BLK_GAMMA) | (1u << ISP_BLK_MAIN) | (1u << ISP_BLK_LV);
+    if ((patched | old) != 0u && snap && snap->magic == SNAP_MAGIC && snap->valid) {
         struct isp_mmio m;
-        if (isp_mmio_map(fd, patched, 1, &m) != ISP_OK) {
+        if (isp_mmio_map(fd, patched | old, 1, &m) != ISP_OK) {
             rc = ISP_ERR_MAP_MMIO;
         } else {
-            if (m.gam.ptr) {
-                volatile uint32_t *g = (volatile uint32_t *)m.gam.ptr;
-                for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) g[i] = snap->gamma[i];
+            if ((old & (1u << ISP_BLK_GAMMA)) && !isp_gamma_equal((const volatile uint32_t *)m.gam.ptr, left->gamma)) {
+                old &= ~(1u << ISP_BLK_GAMMA);
             }
-            if (m.mat.ptr) {
+            /* The live-view matrix is always programmed together with the main one */
+            if ((old & (1u << ISP_BLK_MAIN)) && !isp_main_equal((const volatile uint32_t *)m.mat.ptr, left->main)) {
+                old &= ~((1u << ISP_BLK_MAIN) | (1u << ISP_BLK_LV));
+            }
+            const uint32_t todo = patched | old;
+            if (m.gam.ptr && (todo & (1u << ISP_BLK_GAMMA))) {
+                /* After an ISP reset the knots mean something else: leave them for Sony's writer */
+                const volatile uint32_t *segs = (const volatile uint32_t *)m.segs.ptr;
+                int same = 1;
+                for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+                    if (segs[i] != snap->gamma_segs[i]) same = 0;
+                }
+                volatile uint32_t *g = (volatile uint32_t *)m.gam.ptr;
+                for (uint32_t i = 0; same && i < CXD4132_GAMMA_WORDS; i++) g[i] = snap->gamma[i];
+            }
+            if (m.mat.ptr && (todo & (1u << ISP_BLK_MAIN))) {
                 volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
                 for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) {
                     int32_t v;
@@ -576,7 +635,7 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
                     mat[i] = (uint32_t)v; /* same sign-extended form av-cam writes */
                 }
             }
-            if (m.lv.ptr) {
+            if (m.lv.ptr && (todo & (1u << ISP_BLK_LV))) {
                 volatile uint32_t *lv = (volatile uint32_t *)m.lv.ptr;
                 for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = snap->matrix_lv_raw[i];
             }
@@ -587,6 +646,10 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
     }
     sys_close(fd);
     return rc;
+}
+
+static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot *snap) {
+    return isp_restore_stock_left(avcam_pa, snap, 0);
 }
 
 /*
@@ -629,6 +692,96 @@ static inline int isp_take_stock_snapshot(uint32_t avcam_pa, struct isp_snapshot
 fail:
     if (fd >= 0) sys_close(fd);
     snap->valid = 0;
+    return rc;
+}
+
+#define ISP_INFLIGHT_MS 5u /* a Sony writer already past its entry finishes within microseconds */
+
+/* Writers blocked: put back a complete stock state. Returns 0 only if all of it reads back. */
+static inline int isp_write_whole_stock(const struct isp_mmio *m, const struct isp_snapshot *snap,
+                                        const uint32_t on_ctrl[3]) {
+    volatile uint32_t *gam = (volatile uint32_t *)m->gam.ptr;
+    volatile uint32_t *segs = (volatile uint32_t *)m->segs.ptr;
+    volatile uint32_t *mat = (volatile uint32_t *)m->mat.ptr;
+    uint32_t want[9];
+    for (int i = 0; i < 9; i++) {
+        int32_t v;
+        (void)isp_decode_main((uint32_t)snap->matrix_main[i], &v);
+        want[i] = (uint32_t)v;
+    }
+    for (int tries = 0; tries < 3; tries++) {
+        for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = snap->gamma[i];
+        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) segs[i] = snap->gamma_segs[i];
+        for (int i = 0; i < 3; i++) if (mat[i - 3] != on_ctrl[i]) mat[i - 3] = on_ctrl[i];
+        for (uint32_t i = 0; i < 9u; i++) mat[i] = want[i];
+        if (m->lv.ptr) {
+            volatile uint32_t *lv = (volatile uint32_t *)m->lv.ptr;
+            for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = snap->matrix_lv_raw[i];
+        }
+        armv6_dsb();
+        if (isp_gamma_equal(gam, snap->gamma) && isp_main_equal(mat, want) &&
+            isp_segs_equal(segs, snap->gamma_segs)) return 0;
+    }
+    return -1;
+}
+
+/* Does the gamma block still hold nothing but leftovers of wake-up write `w`? One word that is
+ * neither power-on, look nor stock means that Sony has programmed it since. */
+static inline int isp_wake_leftover(const struct isp_mmio *m, const struct isp_snapshot *snap,
+                                    const struct isp_wake *w) {
+    const volatile uint32_t *gam = (const volatile uint32_t *)m->gam.ptr;
+    const volatile uint32_t *segs = (const volatile uint32_t *)m->segs.ptr;
+    int on = 1, stock = 1;
+    for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+        uint32_t v = segs[i];
+        if (v != ISP_POWER_ON_SEGS[i]) on = 0;
+        if (v != snap->gamma_segs[i]) stock = 0;
+        if (v != ISP_POWER_ON_SEGS[i] && v != snap->gamma_segs[i]) return 0;
+    }
+    for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++) {
+        uint32_t v = gam[i] & 0xFFFFu;
+        if (v != (w->on_gamma[i] & 0xFFFFu)) on = 0;
+        if (v != (snap->gamma[i] & 0xFFFFu)) stock = 0;
+        if (v != (w->on_gamma[i] & 0xFFFFu) && v != (w->look_gamma[i] & 0xFFFFu) &&
+            v != (snap->gamma[i] & 0xFFFFu)) return 0;
+    }
+    return !on && !stock; /* completely power-on or completely stock is fine as it is */
+}
+
+/*
+ * Finish the rollback of a torn wake-up write. Blocks Sony's writers first, lets one that is
+ * already running finish, and only then judges and writes. The writers are always released.
+ */
+static inline int isp_wake_recover(uint32_t avcam_pa, const struct isp_snapshot *snap, struct isp_wake *w) {
+    if (!w->torn) return ISP_OK;
+    if (!isp_snapshot_usable(snap)) return ISP_ERR_IMPLAUSIBLE;
+    if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
+    int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
+    if (fd < 0) return ISP_ERR_DEVMEM;
+    struct devmem_region rw[ISP_BLK_COUNT], lut_ctrl_rw;
+    struct isp_mmio m;
+    uint32_t already = 0;
+    const uint32_t blocks = (1u << ISP_BLK_GAMMA) | (1u << ISP_BLK_MAIN) | (1u << ISP_BLK_LV);
+    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &lut_ctrl_rw, &already);
+    if (rc != ISP_OK) { sys_close(fd); return rc; }
+    rc = isp_mmio_map(fd, blocks, 1, &m);
+    if (rc == ISP_OK) {
+        for (int i = 0; i < ISP_BLK_COUNT; i++) {
+            if ((blocks & (1u << i)) && set_writer_patched(rw[i].ptr, isp_writer_sig(i), 1) != 0) rc = ISP_ERR_PATCH;
+        }
+        if (rc == ISP_OK) {
+            sys_sleep_ms(ISP_INFLIGHT_MS);
+            if (isp_wake_leftover(&m, snap, w) && isp_write_whole_stock(&m, snap, w->on_ctrl) != 0) rc = ISP_ERR_VERIFY;
+            if (rc == ISP_OK) w->torn = 0;
+        }
+        isp_mmio_unmap(&m);
+    }
+    for (int i = 0; i < ISP_BLK_COUNT; i++) {
+        if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 0) != 0) rc = ISP_ERR_PATCH;
+        devmem_close_region(&rw[i]);
+    }
+    devmem_close_region(&lut_ctrl_rw);
+    sys_close(fd);
     return rc;
 }
 
@@ -879,7 +1032,8 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
  * Still 100% fail-closed: validates blook, ORIL, all 32-byte writer signatures, and gamma segs.
  */
 static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct blook_v2 *blk,
-                                               const struct isp_snapshot *snap, uint32_t strength_pct) {
+                                               const struct isp_snapshot *snap, uint32_t strength_pct,
+                                               struct isp_expect *exp, struct isp_wake *prime) {
     if (blook_validate(blk) != 0) return ISP_ERR_BLOOK;
     if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
     if (!isp_snapshot_usable(snap)) return ISP_ERR_IMPLAUSIBLE;
@@ -957,33 +1111,67 @@ static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct b
 
     if (m.segs.ptr && (blocks & (1u << ISP_BLK_GAMMA))) {
         const volatile uint32_t *segs = (const volatile uint32_t *)m.segs.ptr;
-        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
-            if (segs[i] != blk->gamma_seg_counts[i]) { rc = ISP_ERR_SEGS; goto out_mmio; }
-        }
+        if (prime && (!exp || !exp->ctrl_valid)) { rc = ISP_ERR_NO_STOCK; goto out_mmio; }
+        if (prime) {
+            /* Every one of these must hold, or Sony's code is (or was) at work: leave it alone */
+            static const uint32_t identity[9] = {1024u, 0, 0, 0, 1024u, 0, 0, 0, 1024u};
+            if (!isp_segs_equal(segs, ISP_POWER_ON_SEGS) || !m.mat.ptr ||
+                !isp_main_equal((const volatile uint32_t *)m.mat.ptr, identity) ||
+                !isp_segs_equal(snap->gamma_segs, blk->gamma_seg_counts)) { rc = ISP_ERR_SEGS; goto out_mmio; }
+        } else if (!isp_segs_equal(segs, blk->gamma_seg_counts)) { rc = ISP_ERR_SEGS; goto out_mmio; }
     }
+
+    int wrote = 0;
+    /* Until here nothing was changed, so an earlier *exp still describes the ISP */
+    if (exp) exp->valid = 0;
 
     /* Patch needed writers, unpatch any blocks not used by the new look */
     for (int i = 0; i < ISP_BLK_COUNT; i++) {
         int want = (blocks & (1u << i)) ? 1 : 0;
         if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), want) != 0) {
             rc = ISP_ERR_PATCH;
-            goto out_mmio;
+            goto unwind;
         }
     }
     if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER,
                            (blocks & (1u << ISP_BLK_LUT)) ? 1 : 0) != 0) {
         rc = ISP_ERR_PATCH;
-        goto out_mmio;
+        goto unwind;
     }
 
+    /* The ISP may have been reset, or Sony may have switched layout, since the check above */
+    if (m.segs.ptr) {
+        const uint32_t *want = (blocks & (1u << ISP_BLK_GAMMA)) ? blk->gamma_seg_counts : snap->gamma_segs;
+        if (prime) {
+            static const uint32_t identity[9] = {1024u, 0, 0, 0, 1024u, 0, 0, 0, 1024u};
+            sys_sleep_ms(ISP_INFLIGHT_MS); /* then judge again, with nobody else writing */
+            want = ISP_POWER_ON_SEGS;
+            if (!isp_main_equal((const volatile uint32_t *)m.mat.ptr, identity)) { rc = ISP_ERR_SEGS; goto unwind; }
+            for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++) {
+                prime->on_gamma[i] = ((const volatile uint32_t *)m.gam.ptr)[i];
+                prime->look_gamma[i] = eff_gamma[i];
+            }
+            for (int i = 0; i < 3; i++) prime->on_ctrl[i] = ((const volatile uint32_t *)m.mat.ptr)[i - 3];
+        }
+        if (!isp_segs_equal((const volatile uint32_t *)m.segs.ptr, want)) { rc = ISP_ERR_SEGS; goto unwind; }
+    }
+
+    wrote = 1;
     /* Write SRAM (or restore stock for any previously patched block not in this look) */
     if (m.gam.ptr) {
         volatile uint32_t *gam = (volatile uint32_t *)m.gam.ptr;
         const uint32_t *src_g = (blocks & (1u << ISP_BLK_GAMMA)) ? eff_gamma : snap->gamma;
         for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = src_g[i];
+        if (prime && m.segs.ptr) { /* same order as Sony's writer: curve, then layout */
+            volatile uint32_t *segs = (volatile uint32_t *)m.segs.ptr;
+            for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) segs[i] = blk->gamma_seg_counts[i];
+        }
     }
     if (m.mat.ptr) {
         volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
+        if (prime) { /* Sony's (now blocked) matrix writer sets these three words first */
+            for (int i = 0; i < 3; i++) if (mat[i - 3] != exp->ctrl[i]) mat[i - 3] = exp->ctrl[i];
+        }
         if (blocks & (1u << ISP_BLK_MAIN)) {
             for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) mat[i] = (uint32_t)eff_main[i];
         } else {
@@ -1009,6 +1197,48 @@ static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct b
         else isp_write_lut(&m, snap->lut3d, 0, snap->lut3d_ctrl);
     }
 
+    /* Never report a look as applied without reading it back. The registers may take a frame to
+     * show new values, so a mismatch only counts if it persists (no delay when it is right). */
+    armv6_dsb();
+    uint32_t main13[9];
+    for (uint32_t i = 0; i < 9u; i++) main13[i] = (uint32_t)eff_main[i] & 0x1FFFu;
+    for (int tries = 0; tries < 4; tries++) {
+        rc = ISP_OK;
+        if (m.gam.ptr && (blocks & (1u << ISP_BLK_GAMMA)) &&
+            !isp_gamma_equal((const volatile uint32_t *)m.gam.ptr, eff_gamma)) rc = ISP_ERR_VERIFY;
+        if (m.mat.ptr && (blocks & (1u << ISP_BLK_MAIN)) &&
+            !isp_main_equal((const volatile uint32_t *)m.mat.ptr, main13)) rc = ISP_ERR_VERIFY;
+        for (int i = 0; prime && i < 3; i++) {
+            if (((const volatile uint32_t *)m.mat.ptr)[i - 3] != exp->ctrl[i]) rc = ISP_ERR_VERIFY;
+        }
+        if (rc == ISP_OK) break;
+        if (m.segs.ptr && (blocks & (1u << ISP_BLK_GAMMA)) &&
+            !isp_segs_equal((const volatile uint32_t *)m.segs.ptr, blk->gamma_seg_counts)) break;
+        if (tries < 3) sys_sleep_ms(20u);
+    }
+    if (m.segs.ptr && (blocks & (1u << ISP_BLK_GAMMA)) &&
+        !isp_segs_equal((const volatile uint32_t *)m.segs.ptr, blk->gamma_seg_counts)) rc = ISP_ERR_SEGS;
+    if (rc != ISP_OK) goto unwind;
+    if (exp) {
+        exp->blocks = blocks;
+        if (!prime && m.mat.ptr) { /* values the camera itself uses while a look is known to work */
+            for (int i = 0; i < 3; i++) exp->ctrl[i] = ((const volatile uint32_t *)m.mat.ptr)[i - 3];
+            exp->ctrl_valid = 1;
+        }
+        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) exp->segs[i] = blk->gamma_seg_counts[i];
+        for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++) exp->gamma[i] = eff_gamma[i];
+        for (uint32_t i = 0; i < 9u; i++) exp->main[i] = main13[i];
+        exp->valid = 1;
+    }
+    goto out_mmio;
+
+unwind:
+    if (wrote && prime) prime->torn = (isp_write_whole_stock(&m, snap, prime->on_ctrl) != 0);
+    /* Give every register back to Sony's code: a half-applied look must never block it */
+    for (int i = 0; i < ISP_BLK_COUNT; i++) {
+        if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 0) != 0) rc = ISP_ERR_PATCH;
+    }
+    if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0) != 0) rc = ISP_ERR_PATCH;
 out_mmio:
     isp_mmio_unmap(&m);
 out_writers:
@@ -1016,6 +1246,66 @@ out_writers:
     for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
     sys_close(fd);
     return rc;
+}
+
+#define ISP_LIVE_RESET  0 /* gamma layout is not the expected one */
+#define ISP_LIVE_GAMMA  1 /* layout ok, main matrix still identity */
+#define ISP_LIVE_READY  2 /* layout ok, main matrix programmed */
+#define ISP_LIVE_ERR   -1
+
+/*
+ * Read-only look at the ISP. Returns ISP_LIVE_*; *identity = main matrix is the reset value;
+ * *mat_sum fingerprints the matrix. If `exp` is valid, *match says whether the look still holds:
+ * every layout and matrix register, plus 12 of the 96 gamma words, rotating with `phase`.
+ * Without `exp` the question is "has Sony finished programming?", so gamma and matrix must also
+ * make sense; right layout with leftover reset values reports ISP_LIVE_RESET.
+ */
+static inline int isp_live_state(const uint32_t segs[BLOOK_GAMMA_SEG_COUNT], const struct isp_expect *exp,
+                                 uint32_t phase, int *identity, uint32_t *mat_sum, int *match) {
+    *identity = 0; *mat_sum = 0; *match = 0;
+    int fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
+    if (fd < 0) return ISP_LIVE_ERR;
+    struct isp_mmio m;
+    int st = ISP_LIVE_ERR;
+    if (isp_mmio_map(fd, (1u << ISP_BLK_GAMMA) | (1u << ISP_BLK_MAIN), 0, &m) == ISP_OK) {
+        const volatile uint32_t *mat = (const volatile uint32_t *)m.mat.ptr;
+        const volatile uint32_t *gam = (const volatile uint32_t *)m.gam.ptr;
+        uint32_t v[9];
+        int offdiag = 0, same = 1;
+        for (uint32_t i = 0; i < 9u; i++) {
+            v[i] = mat[i] & 0x1FFFu;
+            if ((i % 4u) != 0u && v[i] != 0u) offdiag = 1;
+            *mat_sum = *mat_sum * 31u + v[i];
+        }
+        *identity = (!offdiag && v[0] == 1024u && v[4] == 1024u && v[8] == 1024u);
+        if (!isp_segs_equal((const volatile uint32_t *)m.segs.ptr, segs)) st = ISP_LIVE_RESET;
+        else st = offdiag ? ISP_LIVE_READY : ISP_LIVE_GAMMA;
+        if (!exp) {
+            *match = isp_segs_equal((const volatile uint32_t *)m.segs.ptr, segs); /* layout only */
+            int32_t sm[9];
+            for (uint32_t i = 0; i < 9u; i++) sm[i] = sign_extend_13(v[i]);
+            if (!isp_mat3_plausible(sm)) st = ISP_LIVE_RESET;
+            for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++) {
+                if ((gam[i] & 0xFFFFu) > 1023u) st = ISP_LIVE_RESET;
+            }
+            if ((gam[BLOOK_GAMMA_COUNT - 1u] & 0xFFFFu) <= (gam[0] & 0xFFFFu)) st = ISP_LIVE_RESET;
+        }
+        if (exp && exp->valid) {
+            if (st == ISP_LIVE_RESET) same = 0;
+            if (exp->blocks & (1u << ISP_BLK_MAIN)) {
+                for (uint32_t i = 0; i < 9u; i++) if (v[i] != exp->main[i]) same = 0;
+            }
+            if (exp->blocks & (1u << ISP_BLK_GAMMA)) {
+                for (uint32_t i = phase % 8u; i < BLOOK_GAMMA_COUNT; i += 8u) {
+                    if ((gam[i] & 0xFFFFu) != exp->gamma[i]) same = 0;
+                }
+            }
+            *match = same;
+        }
+        isp_mmio_unmap(&m);
+    }
+    sys_close(fd);
+    return st;
 }
 
 static inline int load_blook_file(const char *path, struct blook_v2 *out) {
