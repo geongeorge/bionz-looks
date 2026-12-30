@@ -512,8 +512,30 @@ static inline int rx100_input_consume_wheel(struct rx100_input_ctx *ctx, uint32_
     return rx100_input_consume_dial(ctx, -1, KSLOT_KURU_L, KSLOT_KURU_R, out_raw);
 }
 
+/*
+ * Front lens Control Ring. Sony's InfraDial (libObj.so eventReceiveCallback @ 0xaa71ec) sends
+ * every turn as KEY_OTHER_RING with status = SIGNED speed in degrees/s, repeated until it stops
+ * at 0. So the sign is the direction, and 0x7FFFFFFC..0x7FFFFFFF are Sony's "no value" markers.
+ * Read only while the looks menu is open; otherwise the ring is Sony's (ISO, shutter speed...).
+ * (rx100_input_consume_dial would throw away every negative status, i.e. one whole direction.)
+ */
+static inline int rx100_ring_dir(uint32_t status) {
+    if (status == 0u || (status >= 0x7FFFFFFCu && status <= 0x7FFFFFFFu)) return 0;
+    return (int32_t)status < 0 ? -1 : +1;
+}
+
 static inline int rx100_input_consume_ring(struct rx100_input_ctx *ctx, uint32_t *out_raw) {
-    return rx100_input_consume_dial(ctx, KSLOT_RING, KSLOT_RING_L, KSLOT_RING_R, out_raw);
+    int d = rx100_input_consume_dial(ctx, -1, KSLOT_RING_L, KSLOT_RING_R, out_raw);
+    volatile uint32_t *p = ctx->key_st2_ptr[KSLOT_RING];
+    if (!p) return d;
+    uint32_t st = *p;
+    int rd = rx100_ring_dir(st);
+    if (rd == 0) return d;
+    *p = 0u;
+    armv6_dsb();
+    if (d != 0) return d;
+    if (out_raw) *out_raw = st;
+    return rd;
 }
 
 static inline void rx100_input_release_all(struct rx100_input_ctx *ctx) {

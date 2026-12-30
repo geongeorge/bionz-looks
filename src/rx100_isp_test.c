@@ -1125,6 +1125,14 @@ static int load_last_look(int *out_idx, uint32_t *out_str) {
     return 0;
 }
 
+/* The ring repeats while it turns: at most one 10% step per 80 ms (8 menu ticks), or a small
+ * turn would jump straight to the end of the scale. */
+static int ring_paced(int dir, uint32_t *wait) {
+    if (*wait > 0u) { (*wait)--; return 0; }
+    if (dir != 0) *wait = 7u;
+    return dir;
+}
+
 static int do_hud(uint32_t pa, int boot_wait) {
     int states[ISP_BLK_COUNT];
     int code = 0;
@@ -1266,6 +1274,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
     uint32_t del_hold_ticks = 0;
     int del_hold_fired = (prev_del != 0u) ? 1 : 0; /* require clean release if held on startup */
     uint32_t fw_hold_ticks = 0;
+    uint32_t ring_wait_ticks = 0;
     int pending_apply_ticks = 0;
     uint32_t stock_pill_ticks = 0;
     uint32_t idle_ticks = 0;
@@ -1537,6 +1546,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             int wheel_dir = rx100_input_consume_wheel(&inp, &wheel_raw);
             int ring_dir  = rx100_input_consume_ring(&inp, &ring_raw);
             (void)wheel_raw; (void)ring_raw;
+            ring_dir = ring_paced(ring_dir, &ring_wait_ticks);
 
             /*
              * Crisp 100 Hz (10ms) per-bit edge detection + fast auto-repeat:
@@ -1560,7 +1570,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             int ui_changed = 0;
             if (wheel_dir != 0) {
                 idle_ticks = 0;
-                cursor += (wheel_dir > 0 ? 1 : -1);
+                cursor += (wheel_dir > 0 ? -1 : 1); /* directions as felt on the camera */
                 if (cursor < 0) cursor = g_cat.count - 1;
                 else if (cursor >= g_cat.count) cursor = 0;
                 pending_apply_ticks = 22; /* 220ms debounce (@ 10ms) */
@@ -1568,7 +1578,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             }
             if (ring_dir != 0 && cursor > 0) {
                 idle_ticks = 0;
-                int ns = (int)strength_pct + (ring_dir > 0 ? 10 : -10);
+                int ns = (int)strength_pct + (ring_dir > 0 ? -10 : 10);
                 if (ns < 10) ns = 10;
                 if (ns > 100) ns = 100;
                 if ((uint32_t)ns != strength_pct) {
@@ -1591,13 +1601,13 @@ static int do_hud(uint32_t pa, int boot_wait) {
                     if (cursor >= g_cat.count) cursor = 0;
                     pending_apply_ticks = 22;
                     ui_changed = 1;
-                } else if (nav_act & NAV_LEFT) {
+                } else if (nav_act & NAV_RIGHT) { /* reported reversed on the camera */
                     if (cursor > 0 && strength_pct > 10u) {
                         strength_pct -= 10u;
                         pending_apply_ticks = 22;
                         ui_changed = 1;
                     }
-                } else if (nav_act & NAV_RIGHT) {
+                } else if (nav_act & NAV_LEFT) {
                     if (cursor > 0 && strength_pct < 100u) {
                         strength_pct += 10u;
                         pending_apply_ticks = 22;
@@ -1903,6 +1913,25 @@ static int do_heal_test(uint32_t pa) {
     }
     return 0;
 }
+
+/* /tmp/ring holds one u32 per 10 ms menu tick: the status Sony stored (0 = nothing new).
+ * Prints '+', '-' or '.' per tick, exactly what the menu acts on. */
+static int do_ring_test(void) {
+    static uint32_t in[256];
+    static volatile uint32_t status;
+    static struct rx100_input_ctx inp;
+    int fd = (int)sys_open("/tmp/ring", SYS_O_RDONLY, 0);
+    long n = sys_read(fd, in, sizeof(in));
+    sys_close(fd);
+    uint32_t wait = 0;
+    inp.key_st2_ptr[KSLOT_RING] = &status;
+    for (long t = 0; t < n / 4; t++) {
+        if (in[t] != 0u) status = in[t];
+        int d = ring_paced(rx100_input_consume_ring(&inp, 0), &wait);
+        tiny_puts_fd(1, d > 0 ? "+" : d < 0 ? "-" : ".");
+    }
+    return 0;
+}
 #endif
 
 static int usage(const char *err) {
@@ -1954,6 +1983,7 @@ int main_c(int argc, char **argv) {
         return do_probe_ddr(1, pa, states);
     }
 #ifdef BIONZ_HEAL_TEST
+    if (str_eq(cmd, "ring-test"))  return do_ring_test();
     if (str_eq(cmd, "heal-test"))  return do_heal_test(RX100M2_AVCAM_DEFAULT_PA);
 #endif
     if (str_eq(cmd, "probe-mmio")) return do_probe_mmio(pa);

@@ -30,6 +30,8 @@ class Lost(Exception):
 
 
 class FakeCam:
+    stuck = False                                    # the look program ignores `stop`
+
     def __init__(self):
         self.fs = {S.TARGET: OLD, S.LAUNCHER: b"\x7fELF launcher /tmp/bionz_disable", "/setting/env.txt": b"PATH=x\n",
                    "/setting/mode/dmode": b"3\n", "/setting/kemco.txt": b"warm.mode=0\n",
@@ -79,7 +81,9 @@ class FakeCam:
             self.touched.add(b)
         elif cmd.startswith("rm -f"):
             self.fs.pop(cmd.split()[2], None)
-        elif not re.match(r"sync|chmod 755|test -x", cmd):
+        elif cmd.startswith(f"{S.TARGET} stop"):
+            self.up = self.up and self.stuck
+        elif not re.match(r"sync|chmod 755|test -x|sleep 1|echo 3 > /proc/sys/vm/drop_caches", cmd):
             raise AssertionError(cmd)
         return f"/ # {c}\r\n{out}RC={rc}\r\n/ # "
 
@@ -112,6 +116,44 @@ class TestSafeUpdate(unittest.TestCase):
             self.assertNotIn(p, c.touched)
         u.disable(); c.reboot(); u.rollback(); c.reboot(); u.enable(); c.reboot()
         self.assertEqual((c.fs[S.TARGET], c.up), (OLD, True))
+
+    def test_update_in_one_go(self):
+        c = self.cam
+        self.u.update(NEWBIN, S.sha(NEWBIN))
+        self.assertNotIn(S.DISABLE, c.fs)
+        c.reboot()
+        self.assertEqual((c.fs[S.TARGET], c.up), (NEWBIN, True))
+        for p in S.UNCHANGED:
+            self.assertNotIn(p, c.touched)
+
+    def test_update_never_replaces_a_running_program(self):
+        self.cam.stuck = True
+        with self.assertRaisesRegex(S.Stop, "still running"):
+            self.u.update(NEWBIN, S.sha(NEWBIN))
+        self.assertEqual(self.cam.fs[S.TARGET], OLD)
+        self.assertIn(S.DISABLE, self.cam.fs)
+
+    def test_update_connection_lost_at_every_operation(self):
+        """A cut leaves a complete program; the documented steps then finish the job."""
+        k = 0
+        while True:
+            k += 1
+            cam = FakeCam()
+            u = self.updater(cam, f"u{k}")
+            cam.die_at = k
+            try:
+                u.update(NEWBIN, S.sha(NEWBIN))
+                break
+            except Lost:
+                pass
+            self.assertIn(cam.fs[S.TARGET], (OLD, NEWBIN), k)
+            cam.reboot()
+            if S.DISABLE not in cam.fs:              # not started yet, or already done
+                self.assertTrue(cam.up)
+                continue
+            u.install(); cam.reboot(); u.enable(); cam.reboot()
+            self.assertEqual((cam.fs[S.TARGET], cam.up), (NEWBIN, True), k)
+        self.assertGreater(k, 60)
 
     def test_steps_refuse_out_of_order(self):
         for step in ("install", "enable", "rollback"):
