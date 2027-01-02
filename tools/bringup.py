@@ -76,6 +76,10 @@ WRITER_SIGNATURES: Dict[str, Tuple[int, bytes]] = {
     ),
 }
 
+SUPPORTED_MODEL = "DSC-RX100M2"
+REPLUG = ("The camera is already in USB service mode, so its model cannot be checked. Unplug USB, take the "
+          "battery out for 10 seconds, start the camera, plug it in again and retry.")
+
 NAND_PROTECTED_PREFIXES = ("/setting", "/system", "/usr", "/dev/nflash")
 
 
@@ -91,6 +95,13 @@ class SenserClient(Protocol):
     def writeFile(self, path: str, data: bytes) -> None: ...
     def readFile(self, path: str) -> bytes: ...
     def runShellCommand(self, command: str) -> str: ...
+
+
+def check_model(found: str, wanted: str) -> None:
+    found = found.strip("\0 ")
+    if found != wanted:
+        raise BringupError(f"This is a {found or 'camera that does not tell its model'}, not a {wanted}. "
+                           "Nothing was changed. See docs/SUPPORTED_CAMERAS.md")
 
 
 def validate_avcam_pa(pa: int) -> None:
@@ -280,7 +291,8 @@ def check_shell(client: SenserClient) -> dict:
 class PmcaSenserAdapter:
     """Live USB adapter around ma1co/Sony-PMCA-RE's SonySenserCamera."""
 
-    def __init__(self, pmca_dir: pathlib.Path, timeout_ms: int = 30000):
+    def __init__(self, pmca_dir: pathlib.Path, timeout_ms: int = 30000, require_model: Optional[str] = None):
+        self.require_model = require_model
         self.pmca_dir = pmca_dir
         self.timeout_ms = timeout_ms
         self._ctx = None
@@ -295,6 +307,7 @@ class PmcaSenserAdapter:
             from pmca.commands.usb import importDriver, listDevices
             from pmca.usb.driver.generic import libusb as libusb_drv
             from pmca.usb.sony import (
+                SonyExtCmdCamera,
                 SonyMscExtCmdDevice,
                 SonySenserAuthDevice,
                 SonySenserCamera,
@@ -323,6 +336,11 @@ class PmcaSenserAdapter:
             raise BringupError(f"Expected 1 Sony USB device, found {len(devices)}")
 
         dev = devices[0]
+        if self.require_model:
+            # Before service mode, and before anything is written
+            if not isinstance(dev, SonyMscExtCmdDevice):
+                raise BringupError(REPLUG)
+            check_model(SonyExtCmdCamera(dev).getCameraInfo().modelName, self.require_model)
         if isinstance(dev, SonyMscExtCmdDevice):
             # Stage 1: start + authenticate on MSC to switch into Service Mode
             auth1 = SonySenserAuthDevice(dev.driver)
