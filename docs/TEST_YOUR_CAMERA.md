@@ -62,7 +62,8 @@ Get-Content Sony-PMCA-RE\requirements.txt | Where-Object { $_ -notmatch 'pyinsta
 
 ### The deeper check: RX100, RX100 III, RX100 IV and RX100 V
 
-Update the camera to Sony's last firmware first (1.10 for the original RX100, 2.00 for the III, IV and V), then add
+Update the camera to Sony's last firmware first (1.10 for the original RX100, [also without Windows](UPDATE_FIRMWARE.md);
+2.00 for the III, IV and V), then add
 `--deep` to the last command. It reads a few small pieces of
 memory and the camera's boot settings. Afterwards unplug USB, turn the camera off, take the battery out for 10 seconds
 and start it again. You may need to set the date. Use a Mac or Linux: Windows needs extra USB drivers for this part.

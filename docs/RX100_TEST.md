@@ -10,9 +10,10 @@ our tests in an emulator, but **nobody has run it on a real RX100 yet**. If you 
 
 ## Before you start
 
-1. Do [the check](TEST_YOUR_CAMERA.md) with `--deep` first. Continue only if it says `all functions found`.
-2. Use a Mac or Linux computer. Install [Zig](https://ziglang.org/download/), then run `make rx100` in `bionz-looks`.
-3. Charge the battery. Set mode `P`, Creative Style `Standard` (all at 0), DRO/Auto HDR `Off`, Picture Effect `Off`,
+1. Check `MENU → Setup → Version`. If it is not 1.10, [update first](UPDATE_FIRMWARE.md).
+2. Do [the check](TEST_YOUR_CAMERA.md) with `--deep` first. Continue only if it says `all functions found`.
+3. Use a Mac or Linux computer. Install [Zig](https://ziglang.org/download/), then run `make rx100` in `bionz-looks`.
+4. Charge the battery. Set mode `P`, Creative Style `Standard` (all at 0), DRO/Auto HDR `Off`, Picture Effect `Off`,
    Quality `Fine`, USB Connection `Mass Storage`, and a long Power Save time.
 
 Run every step from the folder that holds `bionz-looks` and `.pmca-venv`:
