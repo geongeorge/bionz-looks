@@ -11,7 +11,7 @@ import unittest
 import test_unicorn_isp as T
 from test_unicorn_isp import setUpModule  # noqa: F401  (same skip rules)
 
-EXE = pathlib.Path(os.environ.get("HEAL_EXE") or T.ROOT / "build" / "rx100_heal_test")
+EXE = pathlib.Path(os.environ.get("HEAL_EXE") or T.BUILD / "rx100_heal_test")
 RESET_SEGS = (4, 4, 4, 4, 3, 3, 2, 3, 2)
 IDENTITY = [1024, 0, 0, 0, 1024, 0, 0, 0, 1024]
 LOOKS = T.ROOT / "build" / "LOOKS"

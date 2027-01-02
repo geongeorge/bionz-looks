@@ -19,8 +19,13 @@
 #define OSD_WIDTH       640u
 #define OSD_HEIGHT      480u
 #define OSD_FB_BYTES    (OSD_WIDTH * OSD_HEIGHT * 2u) /* 0x96000 */
+#ifdef BIONZ_RX100 /* not confirmed on a camera: draw only where /proc/<im.elf>/maps says */
+#define OSD_DEF_FB0_PA  0u
+#define OSD_DEF_FB1_PA  0u
+#else
 #define OSD_DEF_FB0_PA  0x866F0000u
 #define OSD_DEF_FB1_PA  0x86786000u
+#endif
 
 /* RGBA4444 palette */
 #define COL_TRANSPARENT 0x0000u

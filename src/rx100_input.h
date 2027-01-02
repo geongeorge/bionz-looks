@@ -23,7 +23,13 @@
 #include <stdint.h>
 #include "linux_eabi_sys.h"
 
+/* Where libObj.so keeps the InfraInput pointer, from InfraInput::GetInstance(). On the RX100 the struct
+ * layout, key codes and ring format below were compared in Sony's firmware and are the same. */
+#ifdef BIONZ_RX100
+#define LIBOBJ_INFRAINPUT_OFF   0x00F7D65Cu
+#else
 #define LIBOBJ_INFRAINPUT_OFF   0x00FBB9A0u
+#endif
 
 /* Verified live RX100 II physical key codes */
 #define KEY_TACT_UP             0x00000003u

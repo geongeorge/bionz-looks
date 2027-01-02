@@ -138,6 +138,21 @@ DEFAULT_SCATTER_PATH = pathlib.Path(__file__).resolve().parent / "data" / "rx100
 KR, KG, KB = 0.2126, 0.7152, 0.0722
 
 
+def use_stock(segments: Sequence[int], gamma: Sequence[int], matrix: Sequence[int]) -> None:
+    """Build every following look on another camera's own Standard colors instead of the RX100 II's."""
+    global STOCK_GAMMA_SEG_COUNTS, STOCK_GAMMA_CURVE_96, STOCK_GAMMA_NORM_96, STOCK_STANDARD_MAT_Q10
+    if len(segments) != 9 or sum(1 << n for n in segments) != 96 or len(gamma) != 96 or len(matrix) != 9:
+        raise ValueError("stock colors need 9 segment counts (96 points), 96 gamma values and 9 matrix values")
+    if max(gamma) > 1023 or min(gamma) < 0 or list(gamma) != sorted(gamma) or gamma[0] == gamma[-1]:
+        raise ValueError("stock gamma is not a rising 10-bit curve")
+    if any(not 950 <= sum(matrix[r:r + 3]) <= 1100 for r in (0, 3, 6)):
+        raise ValueError(f"stock matrix does not keep gray neutral: {list(matrix)}")
+    STOCK_GAMMA_SEG_COUNTS = tuple(segments)
+    STOCK_GAMMA_CURVE_96 = tuple(gamma)
+    STOCK_GAMMA_NORM_96 = tuple(v / 1023.0 for v in gamma)
+    STOCK_STANDARD_MAT_Q10 = tuple(matrix)
+
+
 def clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else (hi if v > hi else v)
 
@@ -740,6 +755,7 @@ def main() -> None:
     p_rec = sub.add_parser("recipes", help="Compile all presets from a recipes.json file into an output folder")
     p_rec.add_argument("input", type=pathlib.Path, help="Input recipes.json")
     p_rec.add_argument("-o", "--outdir", type=pathlib.Path, required=True, help="Output directory for .blook files")
+    p_rec.add_argument("--stock", type=pathlib.Path, help="JSON with another camera's stock colors (tools/rx100_test.py)")
     p_rec.add_argument("--scatter", type=pathlib.Path, default=DEFAULT_SCATTER_PATH)
 
     args = ap.parse_args()
@@ -753,6 +769,9 @@ def main() -> None:
         args.output.write_bytes(blob)
         print(f"Wrote {args.output} ({len(blob)} bytes, name={look['name']!r}, flags=0x{look['flags']:x})")
     elif args.cmd == "recipes":
+        if args.stock:
+            st = json.loads(args.stock.read_text(encoding="utf-8"))
+            use_stock(st["segments"], st["gamma"], st["matrix"])
         specs = json.loads(args.input.read_text(encoding="utf-8"))
         args.outdir.mkdir(parents=True, exist_ok=True)
         seen_slots = set()

@@ -4,21 +4,30 @@
 #include <stdint.h>
 
 /*
- * Sony DSC-RX100M2 (v1.10) — CXD4132 CamCore Color Correction Hardware Map
+ * CXD4132 CamCore color hardware, and where each camera's av-cam keeps the functions that program it.
  *
- * Verified from static disassembly of av-cam.bin (ORIL VA 0xC3441000, size 0x627188).
- * Candidate physical base PA 0x83441000 (VA - 0x40000000, inside kemco.txt
- * memrsv=0xFF4000@0x82D90000). Must be confirmed via `rx100_isp_test probe`.
+ * Default build: DSC-RX100M2 v1.10, confirmed on a real camera (ORIL VA 0xC3441000).
+ * -DBIONZ_RX100: original DSC-RX100 v1.10. Read from Sony's firmware and run in an emulator only. Its 3D LUT
+ * code is different, so that build leaves the 3D LUT alone; none of the bundled looks use it.
+ *
+ * PA = VA - 0x40000000. MEMRSV_* is the memrsv range in kemco.txt that contains av-cam.
  */
+#define CAM_ORIL_MAGIC        0x4C49524Fu /* "ORIL" at av-cam + 0x04 */
+#define CAM_MEMRSV_START      0x82D90000u
 
-#define RX100M2_AVCAM_DEFAULT_PA  0x83441000u
-#define RX100M2_AVCAM_VA_BASE     0xC3441000u
-#define RX100M2_AVCAM_SIZE        0x00627188u
-#define RX100M2_ORIL_MAGIC        0x4C49524Fu /* "ORIL" at av-cam + 0x04 */
-
-/* kemco.txt reserved DDR range containing av-cam (memrsv=0xFF4000@0x82D90000) */
-#define RX100M2_MEMRSV_START      0x82D90000u
-#define RX100M2_MEMRSV_END        0x83D84000u
+#ifdef BIONZ_RX100
+#define CAM_HAVE_LUT3D        0
+#define CAM_AVCAM_DEFAULT_PA  0x83431000u
+#define CAM_AVCAM_SIZE        0x005E65FCu
+#define CAM_MEMRSV_END        0x83D10000u
+#define CAM_MEMRSV_TEXT       "[0x82D90000..0x83D10000]"
+#else
+#define CAM_HAVE_LUT3D        1
+#define CAM_AVCAM_DEFAULT_PA  0x83441000u
+#define CAM_AVCAM_SIZE        0x00627188u
+#define CAM_MEMRSV_END        0x83D84000u
+#define CAM_MEMRSV_TEXT       "[0x82D90000..0x83D84000]"
+#endif
 
 /* CamCore CC MMIO Base (physical) */
 #define CXD4132_CC_BASE           0xF4000000u
@@ -61,21 +70,32 @@ static const struct cxd4132_lut_bank CXD4132_LUT3D_BANKS[8] = {
 };
 
 /* Offsets of av-cam.bin hardware writer functions from av-cam base */
-#define RX100M2_OFF_GAMMA_WRITER       0x00344F94u /* VA 0xC3785F94 */
-#define RX100M2_OFF_MAT_MAIN_WRITER    0x001385F4u /* VA 0xC35795F4 */
-#define RX100M2_OFF_MAT_LV_WRITER      0x00137388u /* VA 0xC3578388 */
-#define RX100M2_OFF_LUT3D_CTRL_WRITER  0x00061D8Cu /* VA 0xC34A2D8C */
-#define RX100M2_OFF_LUT3D_WRITER       0x00061DF8u /* VA 0xC34A2DF8 */
+#ifdef BIONZ_RX100
+#define CAM_OFF_GAMMA_WRITER       0x0035FD60u
+#define CAM_OFF_MAT_MAIN_WRITER    0x00277D1Cu
+#define CAM_OFF_MAT_LV_WRITER      0x00276AB4u
+#else
+#define CAM_OFF_GAMMA_WRITER       0x00344F94u /* VA 0xC3785F94 */
+#define CAM_OFF_MAT_MAIN_WRITER    0x001385F4u /* VA 0xC35795F4 */
+#define CAM_OFF_MAT_LV_WRITER      0x00137388u /* VA 0xC3578388 */
+#define CAM_OFF_LUT3D_CTRL_WRITER  0x00061D8Cu /* VA 0xC34A2D8C */
+#define CAM_OFF_LUT3D_WRITER       0x00061DF8u /* VA 0xC34A2DF8 */
+#endif
 
 /* Atomic 16-bit Thumb `bx lr` instruction (little-endian 0x70 0x47 -> 0x4770) */
 #define THUMB_BX_LR_U16 0x4770u
 
-/* Exact 32-byte safety signatures from DSC-RX100M2 v1.10 av-cam.bin */
+/* Exact 32-byte safety signatures from each camera's v1.10 av-cam.bin. Both matrix writers are identical;
+ * the gamma writer differs only in where it calls memcpy (bytes 12..15). */
 #define WRITER_SIG_LEN 32u
 
 static const uint8_t SIG_GAMMA_WRITER[WRITER_SIG_LEN] = {
     0x10, 0xb5, 0x01, 0x68, 0xff, 0x22, 0x04, 0x46,
+#ifdef BIONZ_RX100
+    0x07, 0x48, 0x81, 0x32, 0x79, 0xf6, 0x00, 0xfd,
+#else
     0x07, 0x48, 0x81, 0x32, 0xce, 0xf6, 0x50, 0xf8,
+#endif
     0x60, 0x68, 0x06, 0x4c, 0x0e, 0xc8, 0x0e, 0xc4,
     0x0e, 0xc8, 0x0e, 0xc4, 0x0e, 0xc8, 0x0e, 0xc4,
 };
@@ -94,6 +114,7 @@ static const uint8_t SIG_MAT_LV_WRITER[WRITER_SIG_LEN] = {
     0x5b, 0x0b, 0xe4, 0x04, 0x5b, 0x03, 0xe4, 0x0c,
 };
 
+#if CAM_HAVE_LUT3D
 static const uint8_t SIG_LUT3D_CTRL_WRITER[WRITER_SIG_LEN] = {
     0x01, 0x78, 0x01, 0x29, 0x08, 0xd0, 0x01, 0x7a,
     0x01, 0x29, 0x05, 0xd0, 0x41, 0x7a, 0x01, 0x29,
@@ -107,5 +128,7 @@ static const uint8_t SIG_LUT3D_WRITER[WRITER_SIG_LEN] = {
     0x00, 0x26, 0x2d, 0x32, 0xb1, 0xf1, 0x1a, 0xf9,
     0x61, 0x68, 0x27, 0x48, 0xf0, 0x22, 0xff, 0x31,
 };
+
+#endif
 
 #endif /* CXD4132_ISP_H */

@@ -18,3 +18,8 @@ rx100_isp_test
 __pycache__/
 *.pyc
 .DS_Store
+
+# Results from an owner's camera
+rx100-stock.json
+rx100-report.txt
+camera-report.txt

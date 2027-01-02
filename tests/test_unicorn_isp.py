@@ -7,6 +7,9 @@ Physical memory is modelled with host mmap buffers handed to Unicorn via mem_map
 /dev/mem mappings of the same 4 KB page alias each other exactly like on the camera (gamma,
 segment counts, main matrix and WEN share 0xF4015000; all 8 LUT banks share 0xF4017000).
 
+BIONZ_TEST_CAMERA=rx100 runs the same tests for the original RX100: its build (build/rx100) against its own
+v1.10 av-cam.bin (RX100_AVCAM_BIN).
+
 What this cannot prove: the load address, clock gating, real register widths and read side
 effects. The hardware quirks below are injected assumptions, not measurements.
 """
@@ -33,17 +36,19 @@ except ImportError:
 
 from cube_to_blook import load_scatter_map, pack_lut3d_word, unpack_lut3d_word  # noqa: E402
 
-EXE = ROOT / "build" / "rx100_isp_test"
+M1 = os.environ.get("BIONZ_TEST_CAMERA") == "rx100"
+BUILD = ROOT / "build" / "rx100" if M1 else ROOT / "build"
+EXE = BUILD / "rx100_isp_test"
 PRESETS = ROOT / "build" / "LOOKS" / "tests"
 AVCAM = pathlib.Path(
-    os.environ.get("RX100M2_AVCAM_BIN")
-    or ROOT.parent / "unpacked/firmware.tar_unpacked/0700_part_image/dev"
+    os.environ.get("RX100_AVCAM_BIN" if M1 else "RX100M2_AVCAM_BIN")
+    or ROOT.parent / ("unpacked_m1" if M1 else "unpacked") / "firmware.tar_unpacked/0700_part_image/dev"
     "/nflasha3_unpacked_unpacked/av-cam.bin"
 )
 
 PAGE = 0x1000
-DDR_PA, DDR_END = 0x82D90000, 0x83D84000
-AVCAM_PA, AVCAM_VA = 0x83441000, 0xC3441000
+DDR_PA, DDR_END = 0x82D90000, (0x83D10000 if M1 else 0x83D84000)
+AVCAM_PA, AVCAM_VA = (0x83431000, 0xC3431000) if M1 else (0x83441000, 0xC3441000)
 VA_DELTA = AVCAM_VA - AVCAM_PA
 
 GAMMA, SEGS, WEN = 0xF4015300, 0xF4015494, 0xF4015D40
@@ -57,13 +62,17 @@ FW_WRITERS = (FW_GAMMA, FW_MAIN, FW_LV, FW_LUT)
 FW_CREATE3DLUT, FW_CREATE3DLUT_LEVEL = 0xC37DBB2C, 0xC37DB5B8
 FW_MEMCPY = (0xC3654032, 0xC3654044)  # veneers through a run-time function table
 FW_MEMCLR = 0xC364C604
+if M1:  # same routines in the RX100's av-cam; its 3D LUT code differs and is not used
+    FW_GAMMA, FW_MAIN, FW_LV = 0xC3790D60, 0xC36A8D1C, 0xC36A7AB4
+    FW_WRITERS = (FW_GAMMA, FW_MAIN, FW_LV)
+    FW_MEMCPY, FW_MEMCLR = (0xC360A75E, 0xC360A770), 0xC36027F0
 
 SNAP, LOG = "/tmp/rx100_stock_isp.bin", "/tmp/rx100_detached.log"
 
 STOCK_SEGS = (2, 2, 4, 3, 4, 4, 3, 4, 3)
 STOCK_GAMMA = [min(1023, int(1023 * (i / 95) ** 0.5)) for i in range(96)]
 STOCK_MATRIX = [1500, -400, -76, -300, 1450, -126, -20, -500, 1544]
-STOCK_LUT = [(i * 37) & 0x007F7F7F for i in range(405)]
+STOCK_LUT = [0 if M1 else (i * 37) & 0x007F7F7F for i in range(405)]
 
 
 def setUpModule():
@@ -109,6 +118,7 @@ class Camera:
         self.ddr.buf[AVCAM_PA - DDR_PA:AVCAM_PA - DDR_PA + len(self.image)] = self.image
         self.mmio = {p: Phys(p, PAGE) for p in MMIO_PAGES}
         self.fs = {}
+        self.extra = []               # further Phys regions (screen, im.elf memory)
         self.on_sleep = None          # callable(camera, n_sleeps)
         self.fail_mmap = None         # callable(pa, prot) -> bool
         self.readonly_ddr = set()     # DDR pages that silently drop writes
@@ -120,6 +130,9 @@ class Camera:
     def region(self, pa):
         if DDR_PA <= pa < DDR_END:
             return self.ddr
+        for r in self.extra:
+            if r.pa <= pa < r.pa + r.size:
+                return r
         return self.mmio.get(pa & ~(PAGE - 1))
 
     def rd(self, pa, n=1):
@@ -185,6 +198,8 @@ class Camera:
         self.firmware(FW_LV, self.scratch(0x1500, struct.pack("<9h", *m)))
 
     def sony_write_lut(self, lut=STOCK_LUT):
+        if M1:
+            return
         ctrl = bytearray(18)
         ctrl[0], ctrl[12], ctrl[14] = 1, 0x20, 0
         self.firmware(0xC34A2D8C, self.scratch(0x1680, bytes(ctrl)))
@@ -219,6 +234,7 @@ class Process:
         self.fds = {0: None, 1: "out", 2: "out"}
         self.vmas = {}                # va -> (pa, len)
         self.next_va = 0x40000000
+        self.holes = set()
         self.load(argv)
 
     def load(self, argv):
@@ -282,7 +298,7 @@ class Process:
                                       A.UC_ARM_REG_R3, A.UC_ARM_REG_R4, A.UC_ARM_REG_R5)]
         fn = {2: self.fork, 3: self.read, 4: self.write, 5: self.open, 6: self.close,
               20: lambda *_: 4321, 66: lambda *_: 4321, 91: self.munmap, 162: self.sleep,
-              192: self.mmap2, 241: lambda *_: 0, 242: self.getaffinity,
+              140: self.llseek, 192: self.mmap2, 241: lambda *_: 0, 242: self.getaffinity,
               0x0F0002: lambda *_: 0, 248: self.exit}.get(nr)
         if fn is None:
             raise AssertionError(f"unexpected syscall {nr}")
@@ -340,7 +356,12 @@ class Process:
         self.uc.mem_write(mask, struct.pack("<I", 0b11))
         return 4
 
-    def mmap2(self, _addr, length, prot, _flags, fd, pgoff):
+    def mmap2(self, addr, length, prot, flags, fd, pgoff):
+        if flags & 0x20:  # anonymous: only used to reserve an address range
+            va = self.next_va
+            self.next_va += length + PAGE
+            self.holes.add(va)
+            return va
         assert self.fds[fd][0] == "/dev/mem"
         pa = pgoff << 12
         self.res.mmaps.append((pa, length, prot))
@@ -349,8 +370,11 @@ class Process:
         r = self.cam.region(pa)
         if r is None or length % PAGE or pa + length > r.pa + r.size:
             raise AssertionError(f"unexpected mapping {pa:#x}+{length:#x}")
-        va = self.next_va
-        self.next_va += length + PAGE
+        if flags & 0x10:  # MAP_FIXED
+            va = addr
+        else:
+            va = self.next_va
+            self.next_va += length + PAGE
         if pa in self.cam.readonly_ddr and prot & 2:
             def rd(_uc, off, size, _d):
                 return int.from_bytes(r.buf[pa - r.pa + off:pa - r.pa + off + size], "little")
@@ -363,7 +387,15 @@ class Process:
         self.vmas[va] = (pa, length)
         return va
 
+    def llseek(self, fd, hi, lo, result, *_):
+        self.fds[fd][1] = (hi << 32) | lo
+        self.uc.mem_write(result, struct.pack("<Q", self.fds[fd][1]))
+        return 0
+
     def munmap(self, va, length, *_):
+        if va in self.holes:
+            self.holes.remove(va)
+            return 0
         assert self.vmas.pop(va)[1] == length
         self.uc.mem_unmap(va, length)
         return 0
@@ -397,7 +429,8 @@ def compose(look, stock):
 GAMMA_BLK, MAIN_BLK, LV_BLK, LUT_BLK = (
     "test_01_gamma_invert.blook", "test_02_matrix_main_swaprb.blook",
     "test_03_matrix_lv_swaprb.blook", "test_04_lut3d_shift.blook")
-ALL_PRESETS = (GAMMA_BLK, MAIN_BLK, LV_BLK, LUT_BLK)
+ALL_PRESETS = (GAMMA_BLK, MAIN_BLK, LV_BLK) + (() if M1 else (LUT_BLK,))
+ONE_BLK = MAIN_BLK if M1 else LUT_BLK
 
 
 class IspCase(unittest.TestCase):
@@ -412,7 +445,7 @@ class IspCase(unittest.TestCase):
     def composed_look(self):
         """Full gamma + main + LV + LUT look with matrix composition."""
         raw = bytearray((PRESETS / GAMMA_BLK).read_bytes())
-        struct.pack_into("<I", raw, 8, 0b11111)
+        struct.pack_into("<I", raw, 8, 0b11011 if M1 else 0b11111)
         look = [1100, -50, -26, -30, 1080, -26, -10, -60, 1094]
         struct.pack_into("<9i9h", raw, 464, *look, *look)
         struct.pack_into("<405I", raw, 520, *parse_blook(LUT_BLK)["lut"])
@@ -436,7 +469,7 @@ class TestProbe(IspCase):
         self.cam.clock_gated = True
         r = self.cam.run("probe-ddr")
         self.assertEqual((r.code, r.fault), (0, None), r.out)
-        self.assertEqual(r.out.count("OK (stock v1.10 32B sig)"), 4)
+        self.assertEqual(r.out.count("OK (stock v1.10 32B sig)"), len(FW_WRITERS))
         self.assert_no_mmio(r)
         self.assertTrue(all(prot == 1 for _, _, prot in r.mmaps))
 
@@ -482,7 +515,7 @@ class TestProbe(IspCase):
         self.assertEqual(struct.unpack_from("<96I", snap, 44), tuple(STOCK_GAMMA))
         self.assertEqual(struct.unpack_from("<9i", snap, 428), tuple(STOCK_MATRIX))
         self.assertEqual(struct.unpack_from("<9h", snap, 488), tuple(STOCK_MATRIX))
-        self.assertEqual(struct.unpack_from("<4I", snap, 508), (1, 0x20, 0, 0))
+        self.assertEqual(struct.unpack_from("<4I", snap, 508), (0, 0, 0, 0) if M1 else (1, 0x20, 0, 0))
         self.assertEqual(struct.unpack_from("<405I", snap, 524), tuple(STOCK_LUT))
 
     def test_mmio_rejects_idle_isp(self):
@@ -513,7 +546,7 @@ class TestProbe(IspCase):
         self.assert_writers_stock()
 
     def test_mmio_does_not_save_while_look_active(self):
-        self.assertEqual(self.cam.run("apply", self.put(LUT_BLK)).code, 0)
+        self.assertEqual(self.cam.run("apply", self.put(ONE_BLK)).code, 0)
         del self.cam.fs[SNAP]
         self.assertEqual(self.cam.run("probe-mmio").code, 5)
         self.assertNotIn(SNAP, self.cam.fs)
@@ -644,7 +677,7 @@ class TestApplyRestore(IspCase):
         self.assertEqual(self.cam.rd(GAMMA, 96), STOCK_GAMMA)
 
     def test_restore_unpatches_even_if_isp_is_clock_gated(self):
-        self.cam.run("apply", self.put(LUT_BLK))
+        self.cam.run("apply", self.put(ONE_BLK))
         self.cam.clock_gated = True
         r = self.cam.run("restore")
         self.assertIsNotNone(r.fault)
@@ -743,7 +776,7 @@ class TestRefusals(IspCase):
         """A single word changed behind our back anywhere in any block must be reported."""
         raw, _ = self.composed_look()
         words = ([GAMMA + 4 * i for i in (1, 47, 94)] + [MAIN + 4 * i for i in range(9)]
-                 + [LV + 4 * i for i in range(6)] + [pa + 4 * (n - 1) for pa, n in BANKS])
+                 + [LV + 4 * i for i in range(6)] + [pa + 4 * (n - 1) for pa, n in BANKS if not M1])
         for pa in words:
             self.cam = Camera()
 
@@ -772,7 +805,7 @@ class TestDetached(IspCase):
     def test_apply_hold_restore(self):
         states = []
         self.cam.on_sleep = lambda cam, _n: states.append(cam.mmio_dump())
-        path = self.put(LUT_BLK)
+        path = self.put(ONE_BLK)
         parent = self.cam.run("run-detached", path, "3", "4")
         self.assertEqual(parent.code, 0, parent.out)
         self.assertEqual(parent.mmio, [])
@@ -829,6 +862,7 @@ class TestFirmwareEncoding(IspCase):
         cam.firmware(entry, cam.scratch(self.OBJ, obj))
         return list(struct.unpack_from("<405I", cam.ddr.buf, self.WORK + 0x8A0))
 
+    @unittest.skipIf(M1, "3D LUT not used on the RX100")
     def test_word_packing_and_scatter_match_create3dlut(self):
         rng = random.Random(1)
         planes = [rng.randint(-64, 63) for _ in range(1215)]
@@ -839,6 +873,7 @@ class TestFirmwareEncoding(IspCase):
             want[scatter[i]] = pack_lut3d_word(planes[i], planes[405 + i], planes[810 + i])[0]
         self.assertEqual(got, want)
 
+    @unittest.skipIf(M1, "3D LUT not used on the RX100")
     def test_field_and_axis_names_and_chroma_companding(self):
         """Sony's BT.709->601 conversion identifies which field/axis is Cb and which is Cr.
 

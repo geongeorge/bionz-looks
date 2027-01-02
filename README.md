@@ -3,7 +3,7 @@
 In-camera Fujifilm/Kodak/Leica/Ricoh film simulations, custom on-screen HUD & 22-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
 
 > **Status: Verified Live on Hardware (Live View LCD + 20MP JPEGs, `bad=0`).**
-> **Only for the RX100 II (`DSC-RX100M2`) on firmware 1.10.** Have another Sony? [See the list](docs/SUPPORTED_CAMERAS.md) and [check your camera](docs/TEST_YOUR_CAMERA.md).
+> **Only for the RX100 II (`DSC-RX100M2`) on firmware 1.10.** The original RX100 has an [experimental test version](docs/RX100_TEST.md) that nobody has run on a real camera yet. Have another Sony? [See the list](docs/SUPPORTED_CAMERAS.md) and [check your camera](docs/TEST_YOUR_CAMERA.md).
 >
 > **What it changes:** Sony's firmware is never replaced. The looks themselves run in memory, and the program's files are stored in the camera's `/tmp`. Without the optional auto-start, taking the battery out for ~10 seconds brings back stock behavior. Auto-start (`--install-persist`) also changes boot settings in `/setting` and has its own uninstall step. This is unofficial software: use it at your own risk.
 
