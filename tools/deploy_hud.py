@@ -3,8 +3,9 @@
 Host-side one-command deployer for bionz-looks Custom On-Screen HUD & Film Picker Menu
 (and optional Creative Style watcher) over USB Service Mode (ma1co/Sony-PMCA-RE).
 
-100% RAM-only / zero brick risk: only touches /tmp and live RAM; never writes to
-/system, /usr, or /setting. Pull the battery (10 s) at any time to return to factory stock.
+Installs only on a DSC-RX100M2 with the known firmware. Without --install-persist it writes only to /tmp
+and live RAM, and pulling the battery (10 s) returns to factory stock. --install-persist also changes boot
+settings in /setting; undo it with --uninstall-persist.
 
 Example:
     sudo .pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE
@@ -103,7 +104,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     unmount_sony_volumes()
-    with bringup.PmcaSenserAdapter(args.pmca_dir) as adapter:
+    # Undoing must always work; installing is only for the one camera these addresses belong to.
+    undo = args.stop or args.uninstall_persist
+    with bringup.PmcaSenserAdapter(
+        args.pmca_dir, require_model=None if undo else bringup.SUPPORTED_MODEL
+    ) as adapter:
+        if not undo:
+            bringup.probe_ddr(adapter)  # right firmware too, before the first write
         if args.uninstall_persist:
             print("--- Uninstalling cold-boot persistence & restoring stock ---")
             print(adapter.runShellCommand("/tmp/rx100_isp_test stop 2>/dev/null || true"))
@@ -217,4 +224,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except bringup.BringupError as e:
+        raise SystemExit(f"STOPPED: {e}") from None

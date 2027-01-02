@@ -3,7 +3,9 @@
 In-camera Fujifilm/Kodak/Leica/Ricoh film simulations, custom on-screen HUD & 22-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
 
 > **Status: Verified Live on Hardware (Live View LCD + 20MP JPEGs, `bad=0`).**
-> **Zero Brick Risk (100% RAM-Only):** `rx100_isp_test` never writes to `/system`, `/usr`, or `/setting`. All ISP register patches, OSD overlays, and button hooks live strictly in RAM. **To undo everything and return 100% to factory stock at any time, pull the battery for ~10 seconds** (note: the power switch may only warm-suspend via `warm.mode=2`).
+> **Only for the RX100 II (`DSC-RX100M2`) on firmware 1.10.** Have another Sony? [See the list](docs/SUPPORTED_CAMERAS.md) and [check your camera](docs/TEST_YOUR_CAMERA.md).
+>
+> **What it changes:** Sony's firmware is never replaced. The looks themselves run in memory, and the program's files are stored in the camera's `/tmp`. Without the optional auto-start, taking the battery out for ~10 seconds brings back stock behavior. Auto-start (`--install-persist`) also changes boot settings in `/setting` and has its own uninstall step. This is unofficial software: use it at your own risk.
 
 <p align="center">
   <img src="docs/images/rx100m2_film_picker.jpg" alt="Custom BIONZ LOOKS scrollable Film Picker Menu with 3D LUT badges and Strength bar running live on Sony RX100 II LCD" width="720" />
@@ -73,9 +75,9 @@ Deep-dive hardware notes: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md) · 
 
 ---
 
-## How to Install / Load on Your RX100 II (Zero-Brick, No Firmware Flashing)
+## How to Install / Load on Your RX100 II (No Firmware Flashing)
 
-`bionz-looks` does **not** flash or overwrite your camera's firmware (`/system`, `/usr`, or `/setting` are never modified). Instead, it loads over USB Service Mode into live RAM via [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE), stays active across normal power-off/on cycles (`warm.mode=2`), and **completely resets to factory stock if you pull the battery for ~10 seconds**.
+`bionz-looks` does **not** flash or overwrite your camera's firmware (`/system` and `/usr` are never modified; `/setting` only by the optional auto-start below). Instead, it loads over USB Service Mode into live RAM via [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE), stays active across normal power-off/on cycles (`warm.mode=2`), and **completely resets to factory stock if you pull the battery for ~10 seconds**.
 
 ### Prerequisites
 1. **Camera:** Sony Cyber-shot **DSC-RX100 II (`DSC-RX100M2`)** running official firmware **v1.10** (check `MENU → Setup → Version`; also compatible with v1.00 CamCore offsets, though v1.10 is recommended — official Sony updater can be fetched/verified with `python3 tools/fetch_firmware.py`).
@@ -225,6 +227,8 @@ Exit codes: `0` ok, `1` usage/environment, `2` DDR or `.blook` verification fail
 ```text
 bionz-looks/
 ├── docs/
+│   ├── SUPPORTED_CAMERAS.md        # Which Sony cameras work, and what was checked
+│   ├── TEST_YOUR_CAMERA.md         # Read-only check for other cameras, with a Claude prompt
 │   ├── RX100M2_HW_MAP.md           # Verified CXD4132 v1.10 ISP, OSD & InfraInput hardware map
 │   ├── H10_SOURCE_DESIGN.md        # Alternate color paths & DDR source-table parser
 │   └── PERSISTENCE_DESIGN.md       # Why persistent flash hooks are intentionally omitted
@@ -242,6 +246,8 @@ bionz-looks/
 │   ├── sonyld_2seg.ld              # 2-PT_LOAD linker script required by Sony's /lib/libsonyld.so
 │   └── libsonydl_stub.c            # Link-time stub for DT_NEEDED libsonydl.so
 ├── tools/
+│   ├── check_camera.py             # Read-only: which camera is this, and can it work?
+│   ├── scan_firmware.py            # Look for the needed functions in unpacked Sony firmware
 │   ├── deploy_hud.py               # One-command USB Service Mode deployer (HUD / watcher / stop)
 │   ├── bringup.py                  # Low-level USB Service Mode probe, RAM dumper & H10 analyzer
 │   ├── cube_to_blook.py            # Pure-Python `.cube` 3D LUT & recipe -> `.blook` v2 compiler
