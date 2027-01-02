@@ -31,7 +31,7 @@ typedef int (*fn_set_creative_style_t)(
     int style_box_idx, int contrast, int saturation, int sharpness);
 
 static fn_set_creative_style_t g_real_set_creative_style = 0;
-static uint32_t g_avcam_pa = RX100M2_AVCAM_DEFAULT_PA;
+static uint32_t g_avcam_pa = CAM_AVCAM_DEFAULT_PA;
 static int g_active_custom = 0;
 static struct isp_snapshot g_stock_snap;    /* stock state behind the active look; refreshed per apply */
 static struct isp_snapshot g_scratch_snap;  /* static: keep 2 KB off Sony's UI thread stack */

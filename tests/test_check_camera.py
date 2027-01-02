@@ -86,7 +86,7 @@ class TestReport(unittest.TestCase):
                 return cc.main(), out.read_text()
 
     def test_answers(self):
-        for model, words in (("DSC-RX100M2", "Supported on"), ("DSC-RX100", "best candidate"), ("DSC-RX100M4", "looks possible"), ("NEX-6", "recipe-lab"),
+        for model, words in (("DSC-RX100M2", "Supported on"), ("DSC-RX100", "Experimental"), ("DSC-RX100M4", "looks possible"), ("NEX-6", "recipe-lab"),
                              ("DSC-RX100M5A", "signed"), ("DSC-RX100M6", "signed"), ("FOO", "Do not run the installer")):
             rc, text = self.run_main({"return_value": (model, "1.10")})
             self.assertEqual(rc, 0)

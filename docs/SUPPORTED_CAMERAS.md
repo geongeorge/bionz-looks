@@ -6,7 +6,7 @@
 
 | Camera | Model | Chip | bionz-looks | What you can do |
 | :--- | :--- | :--- | :--- | :--- |
-| RX100 | DSC-RX100 | CXD4132 | Not yet, best candidate | [Run the check](TEST_YOUR_CAMERA.md) with `--deep` and send the report |
+| RX100 | DSC-RX100 | CXD4132 | Experimental test version | [Run the check](TEST_YOUR_CAMERA.md) with `--deep`, then [the test](RX100_TEST.md) |
 | **RX100 II** | DSC-RX100M2 | CXD4132 | **Works** | [Install](../README.md) |
 | RX100 III | DSC-RX100M3 | CXD90014 | Not yet, possible | [Run the check](TEST_YOUR_CAMERA.md) with `--deep` and send the report |
 | RX100 IV | DSC-RX100M4 | CXD90014 | Not yet, possible | [Run the check](TEST_YOUR_CAMERA.md) with `--deep` and send the report |
@@ -62,13 +62,17 @@ The RX100 VA, VI and VII were not scanned. Their signing status comes from
 [Recipe Lab's notes](https://github.com/voxivoid/recipe-lab-sony-pmca/blob/main/docs/FAQ.md) and the
 [Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) documentation.
 
-## What the original RX100 still needs
+## The original RX100
 
-1. A report from a real camera (`check_camera.py --deep`) that confirms the addresses above.
-2. The on-camera program built with those addresses, and working without the 3D LUT function.
-3. New addresses for the on-screen menu and the buttons.
-4. Looks retuned against its own standard colors.
-5. First tests that only change memory, with auto-start left out until everything else works.
+There is a [test version](RX100_TEST.md). In Sony's 1.10 firmware the tone and color functions write to the same chip
+registers as on the RX100 II, and the button codes and button memory layout are the same too. Our program passes its
+tests against that firmware in an emulator. Still unknown until someone tries it on a real camera:
+
+1. Whether the camera's memory is laid out at run time the way its firmware says.
+2. Where its screen memory is. The program looks it up, and does not draw if it cannot find it.
+3. How the looks turn out. They are rebuilt on each camera's own standard colors.
+
+Auto-start and the normal installer stay off for this model until that is confirmed.
 
 ## Repeating the scan
 

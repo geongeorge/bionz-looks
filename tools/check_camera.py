@@ -29,8 +29,8 @@ SAME_CHIP = ("Not supported yet. It has the same chip family as the RX100 II, so
 
 # Firmware facts: docs/SUPPORTED_CAMERAS.md
 VERDICTS = {
-    "DSC-RX100": "Not supported yet, but the best candidate: its 1.10 firmware has the same tone and color "
-                 "functions as the RX100 II. Please run this again with --deep and send the report.",
+    "DSC-RX100": "Experimental test version, for firmware 1.10 only. Run this again with --deep first. If all "
+                 "functions are found, follow docs/RX100_TEST.md.",
     "DSC-RX100M2": "Supported on firmware 1.10. Follow the README to install.",
     "DSC-RX100M3": POSSIBLE, "DSC-RX100M4": POSSIBLE, "DSC-RX100M5": POSSIBLE,
     "DSC-RX100M5A": SIGNED, "DSC-RX100M6": SIGNED, "DSC-RX100M7": SIGNED, "DSC-RX100M7A": SIGNED,

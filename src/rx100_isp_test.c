@@ -1,6 +1,6 @@
 /*
  * rx100_isp_test — Standalone, zero-libc ARMv6 RAM-only ISP probe & tester
- * for Sony DSC-RX100M2 (v1.10) over pmca-console serviceshell.
+ * for Sony DSC-RX100M2 (v1.10), or DSC-RX100 (v1.10) with -DBIONZ_RX100, over pmca-console serviceshell.
  *
  * Usage:
  *   rx100_isp_test probe-ddr    [avcam_pa_hex]              (read-only, DDR only: safe in USB mode)
@@ -30,7 +30,10 @@
 #define MAX_DETACHED_S    3600u
 
 static const char *const BLOCK_NAMES[ISP_BLK_COUNT] = {
-    "gamma", "mat_main", "mat_lv", "lut3d"
+    "gamma", "mat_main", "mat_lv",
+#if CAM_HAVE_LUT3D
+    "lut3d"
+#endif
 };
 
 static int str_eq(const char *a, const char *b) {
@@ -105,14 +108,17 @@ static void put_readback(int fd, const struct isp_readback *rb) {
 /* RAM-only verification. Never maps 0xF4xxxxxx. Returns exit code; states valid if 0. */
 static int do_probe_ddr(int out, uint32_t avcam_pa, int states[ISP_BLK_COUNT]) {
     static const char *const names[ISP_BLK_COUNT] = {
-        "gamma_writer", "mat_main_writer", "mat_lv_writer", "lut3d_writer"
+        "gamma_writer", "mat_main_writer", "mat_lv_writer",
+#if CAM_HAVE_LUT3D
+        "lut3d_writer"
+#endif
     };
     tiny_puts_fd(out, "[rx100_isp_test] DDR PROBE (read-only, no MMIO) avcam_pa=");
     tiny_puthex_fd(out, avcam_pa);
     tiny_puts_fd(out, "\n");
     if (!avcam_pa_in_bounds(avcam_pa)) {
         tiny_puts_fd(out, "ERROR: avcam_pa must be 4KB-aligned with the image inside memrsv "
-                          "[0x82D90000..0x83D84000]\n");
+                          CAM_MEMRSV_TEXT "\n");
         return 2;
     }
     int fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
@@ -173,14 +179,18 @@ static int do_probe_mmio(uint32_t avcam_pa) {
     }
     put_words(1, "  MainMatrix[0..8] @ 0xF401550C:", (const uint32_t *)snap.matrix_main, 9);
     put_words(1, "  LVMatrixRaw[0..5] @ 0xF401C308:", snap.matrix_lv_raw, 6);
+#if CAM_HAVE_LUT3D
     if (devmem_open_region(fd, CXD4132_LUT3D_STAT_PA, 0x44u, 0, &r) == 0) {
         const volatile uint32_t *ls = (const volatile uint32_t *)r.ptr;
         smp[0] = ls[0]; smp[1] = ls[10]; smp[2] = ls[16];
         put_words(1, "  LUT3DStat (0xF4015D00,+0x28,WEN+0x40):", smp, 3);
         devmem_close_region(&r);
     }
+#endif
     sys_close(fd);
+#if CAM_HAVE_LUT3D
     put_words(1, "  LUT3D[0..7]:", snap.lut3d, 8);
+#endif
 
     int stock = 1;
     for (int i = 0; i < ISP_BLK_COUNT; i++) if (states[i] != 0) stock = 0;
@@ -1169,6 +1179,13 @@ static int do_hud(uint32_t pa, int boot_wait) {
             return 1;
         }
     }
+#ifdef BIONZ_RX100
+    if (!pre_inp.fb_pa[0] || !pre_inp.fb_pa[1]) {
+        tiny_puts_fd(2, "ERROR: screen buffers not found; nothing was started\n");
+        rx100_input_close(&pre_inp);
+        return 1;
+    }
+#endif
     uint32_t fb0_pa = pre_inp.fb_pa[0] ? pre_inp.fb_pa[0] : OSD_DEF_FB0_PA;
     uint32_t fb1_pa = pre_inp.fb_pa[1] ? pre_inp.fb_pa[1] : OSD_DEF_FB1_PA;
     tiny_puts_fd(1, "  im.elf PID="); tiny_putdec_fd(1, pre_inp.im_pid);
@@ -1934,6 +1951,91 @@ static int do_ring_test(void) {
 }
 #endif
 
+#ifdef BIONZ_RX100
+/* Addresses for the screen and buttons come from Sony's firmware, not from a camera: log what is really there.
+ * Never closes `inp`, because closing writes to Sony's key table. */
+static void capture_input(int log, struct rx100_input_ctx *inp, struct osd_ctx *osd, int *have_input, int *have_osd) {
+    int rc = rx100_input_open(inp);
+    *have_input = (rc == 0);
+    tiny_puts_fd(log, "buttons: ");
+    if (rc == 0) tiny_puts_fd(log, "found"); else { tiny_puts_fd(log, "NOT FOUND step "); tiny_putdec_fd(log, (uint32_t)-rc); }
+    tiny_puts_fd(log, " libObj="); tiny_puthex_fd(log, inp->libobj_base);
+    tiny_puts_fd(log, "\nscreen: "); tiny_puthex_fd(log, inp->fb_pa[0]);
+    tiny_puts_fd(log, " "); tiny_puthex_fd(log, inp->fb_pa[1]);
+    *have_osd = inp->fb_pa[0] && inp->fb_pa[1] && osd_open(osd, inp->fb_pa[0], inp->fb_pa[1]) == 0;
+    tiny_puts_fd(log, *have_osd ? " found\n" : " NOT FOUND\n");
+}
+
+/*
+ * Read-only. Runs after USB is unplugged: saves this camera's own stock colors to STOCK_SNAP_PATH, and logs
+ * which buttons reacted and whether the shooting screen is recognized. Writes to log and snapshot files only.
+ */
+static int do_capture(uint32_t delay, uint32_t duration) {
+    const uint32_t pa = CAM_AVCAM_DEFAULT_PA;
+    int states[ISP_BLK_COUNT], code = do_probe_ddr(1, pa, states);
+    if (code != 0) return code;
+    for (int i = 0; i < ISP_BLK_COUNT; i++) {
+        if (states[i] != 0) { tiny_puts_fd(2, "ERROR: a look is active; run stop first\n"); return 2; }
+    }
+    int log = detach("capture", &code);
+    if (log < 0) return code;
+    log_ticks(log, delay, "delay");
+
+    struct rx100_input_ctx inp;
+    struct osd_ctx osd;
+    int have_input = 0, have_osd = 0, saved = 0, last_rc = ISP_OK;
+    uint32_t seen[KSLOT_COUNT], ring_plus = 0, ring_minus = 0, live = 0, looks = 0;
+    for (int k = 0; k < KSLOT_COUNT; k++) ((volatile uint32_t *)seen)[k] = 0;
+    capture_input(log, &inp, &osd, &have_input, &have_osd);
+
+    for (uint32_t t = 0; t < duration * 25u; t++) {
+        for (int k = 0; have_input && k < KSLOT_COUNT; k++) {
+            uint32_t v = rx100_input_status(&inp, k);
+            if (v) seen[k] = v;
+            if (k == KSLOT_RING && v) { if (rx100_ring_dir(v) > 0) ring_plus++; else if (rx100_ring_dir(v) < 0) ring_minus++; }
+        }
+        if (t % 25u == 0u) {
+            if (have_osd) {
+                const uint32_t p = 140u * OSD_WIDTH + 180u;
+                looks++;
+                if ((osd.fb[0][p] & 0xFu) == 0u && (osd.fb[1][p] & 0xFu) == 0u) live++;
+            }
+            if (!saved) {
+                /* Logged first: reading a switched-off ISP would end this process here */
+                if (t == 0u) tiny_puts_fd(log, "reading ISP\n");
+                struct isp_snapshot snap, scratch;
+                int fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
+                last_rc = fd < 0 ? ISP_ERR_DEVMEM : isp_read_settled(fd, &snap, &scratch);
+                if (fd >= 0) sys_close(fd);
+                if (last_rc == ISP_OK && (!isp_snapshot_usable(&snap) || is_identity_main_matrix(&snap) ||
+                                          (isp_snapshot_implausible(&snap) & (1u << ISP_BLK_LV)))) last_rc = ISP_ERR_IMPLAUSIBLE;
+                if (last_rc == ISP_OK && save_snapshot_file(STOCK_SNAP_PATH, &snap) == 0) {
+                    saved = 1;
+                    put_words(log, "segments:", snap.gamma_segs, BLOOK_GAMMA_SEG_COUNT);
+                    put_words(log, "matrix:", (const uint32_t *)snap.matrix_main, 9);
+                }
+            }
+        }
+        sys_sleep_ms(40u);
+    }
+    tiny_puts_fd(log, "keys seen:");
+    for (int k = 0; k < KSLOT_COUNT; k++) {
+        if (!seen[k]) continue;
+        tiny_puts_fd(log, " "); tiny_puthex_fd(log, KSLOT_CODES[k]);
+        tiny_puts_fd(log, "="); tiny_puthex_fd(log, seen[k]);
+    }
+    tiny_puts_fd(log, "\nring: +"); tiny_putdec_fd(log, ring_plus);
+    tiny_puts_fd(log, " -"); tiny_putdec_fd(log, ring_minus);
+    tiny_puts_fd(log, "\nshooting screen: "); tiny_putdec_fd(log, live);
+    tiny_puts_fd(log, "/"); tiny_putdec_fd(log, looks);
+    tiny_puts_fd(log, "\n");
+    put_result(log, "stock colors", last_rc);
+    tiny_puts_fd(log, saved ? "capture complete\n" : "capture incomplete\n");
+    sys_close(log);
+    return saved ? 0 : 5;
+}
+#endif
+
 static int usage(const char *err) {
     if (err) {
         tiny_puts_fd(2, "ERROR: ");
@@ -1951,7 +2053,11 @@ static int usage(const char *err) {
         "  rx100_isp_test hud-boot   [avcam_pa_hex]\n"
         "  rx100_isp_test stop       [avcam_pa_hex]\n"
         "  rx100_isp_test run-detached-noop <delay_s> <duration_s>\n"
-        "  rx100_isp_test run-detached <file.blook> <delay_s> <duration_s> [avcam_pa_hex]\n");
+        "  rx100_isp_test run-detached <file.blook> <delay_s> <duration_s> [avcam_pa_hex]\n"
+#ifdef BIONZ_RX100
+        "  rx100_isp_test capture <delay_s> <duration_s>\n"
+#endif
+        );
     return 1;
 }
 
@@ -1963,7 +2069,7 @@ static int parse_times(char **argv, uint32_t *delay, uint32_t *duration) {
 int main_c(int argc, char **argv) {
     if (argc < 2) return usage(0);
     const char *cmd = argv[1];
-    uint32_t pa = RX100M2_AVCAM_DEFAULT_PA;
+    uint32_t pa = CAM_AVCAM_DEFAULT_PA;
     uint32_t delay = 0, duration = 0;
 
     /* Index of the optional trailing [avcam_pa_hex]; 0 = command does not take one */
@@ -1984,7 +2090,17 @@ int main_c(int argc, char **argv) {
     }
 #ifdef BIONZ_HEAL_TEST
     if (str_eq(cmd, "ring-test"))  return do_ring_test();
-    if (str_eq(cmd, "heal-test"))  return do_heal_test(RX100M2_AVCAM_DEFAULT_PA);
+    if (str_eq(cmd, "heal-test"))  return do_heal_test(CAM_AVCAM_DEFAULT_PA);
+#endif
+#ifdef BIONZ_RX100
+    if (str_eq(cmd, "capture")) {
+        if (argc != 4 || !parse_times(&argv[2], &delay, &duration)) {
+            return usage("need <delay_s 0..3600> <duration_s 1..3600>");
+        }
+        return do_capture(delay, duration);
+    }
+    /* `watch` needs a Sony setting ID that was only checked on the RX100 II; `hud-boot` is for auto-start */
+    if (str_eq(cmd, "watch") || str_eq(cmd, "hud-boot")) return usage("not available on the RX100 yet");
 #endif
     if (str_eq(cmd, "probe-mmio")) return do_probe_mmio(pa);
     if (str_eq(cmd, "apply"))      return do_apply(argv[2], pa);

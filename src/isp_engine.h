@@ -2,7 +2,7 @@
 #define ISP_ENGINE_H
 
 /*
- * RAM-only CXD4132 ISP engine for DSC-RX100M2 v1.10.
+ * RAM-only CXD4132 ISP engine. Cameras and their addresses: include/cxd4132_isp.h.
  *
  * Safety contract:
  *   1. Never writes to NAND flash.
@@ -115,8 +115,8 @@ static inline void devmem_close_region(struct devmem_region *r) {
 
 static inline int avcam_pa_in_bounds(uint32_t avcam_pa) {
     if ((avcam_pa & (PAGE_SIZE_4K - 1u)) != 0u) return 0;
-    if (avcam_pa < RX100M2_MEMRSV_START) return 0;
-    if (avcam_pa > RX100M2_MEMRSV_END - RX100M2_AVCAM_SIZE) return 0;
+    if (avcam_pa < CAM_MEMRSV_START) return 0;
+    if (avcam_pa > CAM_MEMRSV_END - CAM_AVCAM_SIZE) return 0;
     return 1;
 }
 
@@ -183,20 +183,31 @@ static inline int set_writer_patched(volatile uint8_t *code, const uint8_t expec
 #define ISP_BLK_MAIN  1
 #define ISP_BLK_LV    2
 #define ISP_BLK_LUT   3
+#if CAM_HAVE_LUT3D
 #define ISP_BLK_COUNT 4
-#define ISP_ALL_BLOCKS 0xFu
+#else
+#define ISP_BLK_COUNT 3 /* no LUT block: a look that needs one is refused */
+#endif
+#define ISP_ALL_BLOCKS ((1u << ISP_BLK_COUNT) - 1u)
 
 static const uint32_t ISP_WRITER_OFFS[ISP_BLK_COUNT] = {
-    RX100M2_OFF_GAMMA_WRITER, RX100M2_OFF_MAT_MAIN_WRITER,
-    RX100M2_OFF_MAT_LV_WRITER, RX100M2_OFF_LUT3D_WRITER
+    CAM_OFF_GAMMA_WRITER, CAM_OFF_MAT_MAIN_WRITER,
+    CAM_OFF_MAT_LV_WRITER,
+#if CAM_HAVE_LUT3D
+    CAM_OFF_LUT3D_WRITER
+#endif
 };
 
 static inline const uint8_t *isp_writer_sig(int blk) {
     switch (blk) {
     case ISP_BLK_GAMMA: return SIG_GAMMA_WRITER;
     case ISP_BLK_MAIN:  return SIG_MAT_MAIN_WRITER;
+#if CAM_HAVE_LUT3D
     case ISP_BLK_LV:    return SIG_MAT_LV_WRITER;
     default:            return SIG_LUT3D_WRITER;
+#else
+    default:            return SIG_MAT_LV_WRITER;
+#endif
     }
 }
 
@@ -214,17 +225,17 @@ static inline int isp_verify_oril(int mem_fd, uint32_t avcam_pa) {
     if (devmem_open_region(mem_fd, avcam_pa, 16u, 0, &r) != 0) return -2;
     uint32_t magic = ((const volatile uint32_t *)r.ptr)[1];
     devmem_close_region(&r);
-    return (magic == RX100M2_ORIL_MAGIC) ? 0 : -3;
+    return (magic == CAM_ORIL_MAGIC) ? 0 : -3;
 }
 
-/* Read-only signature check for all 4 ISP writer functions */
-static inline int isp_verify_all_writers(int mem_fd, uint32_t avcam_pa, int out_states[4]) {
+/* Read-only signature check for every ISP writer function */
+static inline int isp_verify_all_writers(int mem_fd, uint32_t avcam_pa, int out_states[ISP_BLK_COUNT]) {
     if (isp_verify_oril(mem_fd, avcam_pa) != 0) {
-        for (int i = 0; i < 4; i++) out_states[i] = -20;
+        for (int i = 0; i < ISP_BLK_COUNT; i++) out_states[i] = -20;
         return -1;
     }
     int all_ok = 1;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < ISP_BLK_COUNT; i++) {
         struct devmem_region r;
         if (devmem_open_region(mem_fd, avcam_pa + ISP_WRITER_OFFS[i], WRITER_SIG_LEN, 0, &r) != 0) {
             out_states[i] = -10;
@@ -325,7 +336,7 @@ static inline int isp_mmio_map(int fd, uint32_t blocks, int writable, struct isp
     if (blocks & (1u << ISP_BLK_LV)) {
         bad |= devmem_open_region(fd, CXD4132_MAT_LV_BASE_PA, 0x40u, writable, &m->lv);
     }
-    if (blocks & (1u << ISP_BLK_LUT)) {
+    if (CAM_HAVE_LUT3D && (blocks & (1u << ISP_BLK_LUT))) {
         if (writable) {
             bad |= devmem_open_region(fd, CXD4132_LUT3D_CLK_PA, 4u, 1, &m->lut_clk);
         }
@@ -437,6 +448,7 @@ static inline void isp_read_mmio(const struct isp_mmio *m, struct isp_snapshot *
         snap->matrix_lv[row * 3 + 2] = sign_extend_13(v1 >> 16);
     }
 
+#if CAM_HAVE_LUT3D
     const volatile uint32_t *lc = (const volatile uint32_t *)m->lut_ctrl.ptr;
     snap->lut3d_ctrl[0] = lc[0];   /* 0xF4015D00: master enable */
     snap->lut3d_ctrl[1] = lc[12];  /* 0xF4015D30: gain/strength (0x20 = 100%) */
@@ -449,6 +461,10 @@ static inline void isp_read_mmio(const struct isp_mmio *m, struct isp_snapshot *
         uint32_t cnt  = CXD4132_LUT3D_BANKS[b].word_count;
         for (uint32_t i = 0; i < cnt; i++) snap->lut3d[woff + i] = bk[i];
     }
+#else /* never read; keep the snapshot file format */
+    for (uint32_t i = 0; i < 4u; i++) ((volatile uint32_t *)snap->lut3d_ctrl)[i] = 0;
+    for (uint32_t i = 0; i < BLOOK_LUT3D_COUNT; i++) ((volatile uint32_t *)snap->lut3d)[i] = 0;
+#endif
 }
 
 static inline int isp_snapshot_equal(const struct isp_snapshot *a, const struct isp_snapshot *b) {
@@ -479,7 +495,7 @@ static inline int isp_read_settled(int fd, struct isp_snapshot *snap, struct isp
         sys_sleep_ms(ISP_SETTLE_INTERVAL_MS);
         struct isp_snapshot *cur = (n & 1u) ? scratch : snap;
         isp_read_mmio(&m, cur);
-        if (*(const volatile uint32_t *)m.wen.ptr == 0u && isp_snapshot_equal(snap, scratch)) {
+        if ((!CAM_HAVE_LUT3D || *(const volatile uint32_t *)m.wen.ptr == 0u) && isp_snapshot_equal(snap, scratch)) {
             rc = ISP_OK;
             break;
         }
@@ -489,7 +505,17 @@ static inline int isp_read_settled(int fd, struct isp_snapshot *snap, struct isp
     return rc;
 }
 
-/* Map all 4 writer prologues + 3D LUT ctrl writer, verify ORIL + signatures. */
+/* Patch or un-patch the 3D LUT control writer; nothing to do on a camera without LUT support. */
+static inline int isp_patch_lut_ctrl(const struct devmem_region *r, int enable) {
+#if CAM_HAVE_LUT3D
+    return set_writer_patched(r->ptr, SIG_LUT3D_CTRL_WRITER, enable);
+#else
+    (void)r; (void)enable;
+    return 0;
+#endif
+}
+
+/* Map every writer prologue (and the 3D LUT ctrl writer), verify ORIL + signatures. */
 static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
                                   struct devmem_region rw[ISP_BLK_COUNT],
                                   struct devmem_region *lut_ctrl_rw,
@@ -509,8 +535,9 @@ static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
         if (st < 0) rc = ISP_ERR_SIG;
         else if (st == 1) *out_patched |= 1u << i;
     }
+#if CAM_HAVE_LUT3D
     if (rc == ISP_OK) {
-        if (devmem_open_region(fd, avcam_pa + RX100M2_OFF_LUT3D_CTRL_WRITER, WRITER_SIG_LEN, writable, lut_ctrl_rw) != 0) {
+        if (devmem_open_region(fd, avcam_pa + CAM_OFF_LUT3D_CTRL_WRITER, WRITER_SIG_LEN, writable, lut_ctrl_rw) != 0) {
             rc = ISP_ERR_MAP_DDR;
         } else {
             int st = check_writer_sig32(lut_ctrl_rw->ptr, SIG_LUT3D_CTRL_WRITER);
@@ -518,6 +545,7 @@ static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
             else if (st == 1) *out_patched |= 1u << ISP_BLK_LUT;
         }
     }
+#endif
     if (rc != ISP_OK) {
         devmem_close_region(lut_ctrl_rw);
         for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
@@ -575,7 +603,7 @@ static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut,
 }
 
 /*
- * Un-patch all 4 writers, then (if `snap` is valid) put the stock SRAM content back for the
+ * Un-patch all writers, then (if `snap` is valid) put the stock SRAM content back for the
  * blocks that were patched. Un-patching comes first because it only touches DDR: if the ISP
  * is clock-gated and the MMIO access faults, av-cam is already back to stock code.
  * Blocks whose writer was never patched are left alone: av-cam kept them current. Exception:
@@ -599,7 +627,7 @@ static inline int isp_restore_stock_left(uint32_t avcam_pa, const struct isp_sna
         if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 0) != 0) rc = ISP_ERR_PATCH;
         devmem_close_region(&rw[i]);
     }
-    if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0) != 0) rc = ISP_ERR_PATCH;
+    if (isp_patch_lut_ctrl(&lut_ctrl_rw, 0) != 0) rc = ISP_ERR_PATCH;
     devmem_close_region(&lut_ctrl_rw);
 
     uint32_t old = (left && left->valid) ? (left->blocks & ~patched) : 0u;
@@ -842,7 +870,7 @@ static inline uint32_t blend_lut3d_word(uint32_t stock_w, uint32_t look_w, uint3
 }
 
 /*
- * Apply a validated `.blook` v2 to RX100 II hardware ISP SRAM (RAM-only) at `strength_pct`
+ * Apply a validated `.blook` v2 to the hardware ISP SRAM (RAM-only) at `strength_pct`
  * (0..100, linearly blending gamma, matrices, and 3D LUT deltas against `snap`).
  * `snap` must come from isp_take_stock_snapshot() just before this call; persist it first so
  * the look stays restorable if this process dies. Nothing is modified until every DDR and
@@ -860,6 +888,9 @@ static inline int isp_apply_blook_strength(uint32_t avcam_pa, const struct blook
     if (strength_pct > 100u) strength_pct = 100u;
 
     const uint32_t blocks  = isp_blocks_from_flags(blk->flags);
+#if !CAM_HAVE_LUT3D
+    if (blocks & ~ISP_ALL_BLOCKS) return ISP_ERR_BLOOK; /* look uses the 3D LUT */
+#endif
     const int      compose = (blk->flags & BLOOK_MATRIX_COMPOSE) != 0u;
     if (compose && (blocks & (1u << ISP_BLK_LV)) &&
         (isp_snapshot_implausible(snap) & (1u << ISP_BLK_LV))) {
@@ -949,9 +980,9 @@ static inline int isp_apply_blook_strength(uint32_t avcam_pa, const struct blook
         }
     }
     if (blocks & (1u << ISP_BLK_LUT)) {
-        if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 1) != 0) {
+        if (isp_patch_lut_ctrl(&lut_ctrl_rw, 1) != 0) {
             for (int j = 0; j < ISP_BLK_COUNT; j++) (void)set_writer_patched(rw[j].ptr, isp_writer_sig(j), 0);
-            (void)set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0);
+            (void)isp_patch_lut_ctrl(&lut_ctrl_rw, 0);
             rc = ISP_ERR_PATCH;
             goto out_mmio;
         }
@@ -1040,6 +1071,9 @@ static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct b
     if (strength_pct > 100u) strength_pct = 100u;
 
     const uint32_t blocks  = isp_blocks_from_flags(blk->flags);
+#if !CAM_HAVE_LUT3D
+    if (blocks & ~ISP_ALL_BLOCKS) return ISP_ERR_BLOOK; /* look uses the 3D LUT */
+#endif
     const int      compose = (blk->flags & BLOOK_MATRIX_COMPOSE) != 0u;
     if (compose && (blocks & (1u << ISP_BLK_LV)) &&
         (isp_snapshot_implausible(snap) & (1u << ISP_BLK_LV))) {
@@ -1133,8 +1167,7 @@ static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct b
             goto unwind;
         }
     }
-    if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER,
-                           (blocks & (1u << ISP_BLK_LUT)) ? 1 : 0) != 0) {
+    if (isp_patch_lut_ctrl(&lut_ctrl_rw, (blocks & (1u << ISP_BLK_LUT)) ? 1 : 0) != 0) {
         rc = ISP_ERR_PATCH;
         goto unwind;
     }
@@ -1238,7 +1271,7 @@ unwind:
     for (int i = 0; i < ISP_BLK_COUNT; i++) {
         if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 0) != 0) rc = ISP_ERR_PATCH;
     }
-    if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0) != 0) rc = ISP_ERR_PATCH;
+    if (isp_patch_lut_ctrl(&lut_ctrl_rw, 0) != 0) rc = ISP_ERR_PATCH;
 out_mmio:
     isp_mmio_unmap(&m);
 out_writers:
