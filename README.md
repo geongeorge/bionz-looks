@@ -80,7 +80,7 @@ Deep-dive hardware notes: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md) · 
 `bionz-looks` does **not** flash or overwrite your camera's firmware (`/system` and `/usr` are never modified; `/setting` only by the optional auto-start below). Instead, it loads over USB Service Mode into live RAM via [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE), stays active across normal power-off/on cycles (`warm.mode=2`), and **completely resets to factory stock if you pull the battery for ~10 seconds**.
 
 ### Prerequisites
-1. **Camera:** Sony Cyber-shot **DSC-RX100 II (`DSC-RX100M2`)** running official firmware **v1.10** (check `MENU → Setup → Version`; also compatible with v1.00 CamCore offsets, though v1.10 is recommended — official Sony updater can be fetched/verified with `python3 tools/fetch_firmware.py`).
+1. **Camera:** Sony Cyber-shot **DSC-RX100 II (`DSC-RX100M2`)** running official firmware **v1.10** (check `MENU → Setup → Version`; also compatible with v1.00 CamCore offsets, though v1.10 is recommended — [how to update without Windows](docs/UPDATE_FIRMWARE.md)).
 2. **Computer (macOS / Linux / Windows):**
    - **Python 3.8+**
    - **[Zig](https://ziglang.org/)** (zero-setup ARMv6 SoftVFP cross-compiler — `brew install zig` on macOS)
